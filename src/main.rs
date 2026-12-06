@@ -1,8 +1,9 @@
 //! jtorproxy: a local SOCKS5 proxy that routes JDownloader through Tor, using an
 //! embedded Rust Tor client (arti-client). No external `tor` binary is needed.
 //!
-//! * 10 logical relay identities (isolated arti clients, separate circuits) behind a
-//!   single SOCKS5 listener on 127.0.0.1:9999. Routing is sticky per host hash + epoch.
+//! * 10 logical relay identities behind a single SOCKS5 listener on 127.0.0.1:9999.
+//!   Every connection gets its own fresh circuit (a new isolated client per stream),
+//!   so streams never share a circuit. Relay selection is sticky per host hash + epoch.
 //! * Reconnect endpoint http://127.0.0.1:9998/reconnect for JDownloader (LiveHeader):
 //!   every call builds fresh circuits.
 //! * JDownloader control: writes the reconnect/proxy configuration, starts/restarts JD.
@@ -10,8 +11,7 @@
 //! * Speed watchdog (configurable): sustained low throughput -> JD restart.
 //! * Markdown export of all JD links (downloadList / linkcollector).
 //! * Captcha helper: opens the newest local JD captcha URL in Tor Browser only.
-//! * GUI (egui): status, relay table, watchdog/throttle/connection settings,
-//!   buttons, debug log.
+//! * GUI (egui): status, relay table, watchdog/throttle settings, buttons, debug log.
 //! * Single-instance lock: a second instance exits immediately.
 //!
 //! Everything goes through Tor (arti). There is no direct fallback and no
@@ -28,7 +28,7 @@ use futures::StreamExt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,19 @@ const RELAY_MAX_FAILS: u64 = 5;
 const RELAY_SLOW_TICKS: u64 = 36; // 36 x 5 s = 180 s of almost no throughput despite a queue
 const RELAY_BAN_MS: u64 = 5 * 60 * 1000;
 const RELAY_SLOW_KIBS: f64 = 2.0;
+// Per-connection keepalive: grace period with no kicks, idle read timeout
+// (stale streams), and minimum average throughput afterwards (slow streams).
+const STREAM_GRACE_SECS: f64 = 60.0;
+const STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+const STREAM_SLOW_FLOOR_BPS: f64 = 2.0 * 1024.0;
+
+/// True when a stream this old and this small should be kicked as too slow:
+/// past the grace period and below the throughput floor on average.
+/// Callers pass the effective age (wall time minus throttled waits) so the
+/// global throttle never makes a stream look slow.
+fn stream_too_slow(elapsed_secs: f64, bytes: u64) -> bool {
+    elapsed_secs > STREAM_GRACE_SECS && (bytes as f64) < elapsed_secs * STREAM_SLOW_FLOOR_BPS
+}
 
 // --------------------------------------------------------------- Paths
 static JD_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -132,20 +145,10 @@ struct Settings {
     auto_open_captcha: bool,
     speed_watchdog_enabled: bool,
     speed_max_kibs: i64,
-    max_connections: i64,
     speed_min_pct: i64,
     speed_min_secs: i64,
     throttle_enabled: bool,
     throttle_max_kibs: i64,
-}
-
-/// Valid range for `max_connections`.
-const MAX_CONN_MIN: i64 = 1;
-const MAX_CONN_MAX: i64 = 500;
-const MAX_CONN_DEFAULT: i64 = 100;
-
-fn clamp_max_connections(v: i64) -> i64 {
-    v.clamp(MAX_CONN_MIN, MAX_CONN_MAX)
 }
 
 impl Default for Settings {
@@ -155,7 +158,6 @@ impl Default for Settings {
             auto_open_captcha: true,
             speed_watchdog_enabled: true,
             speed_max_kibs: 4096,
-            max_connections: MAX_CONN_DEFAULT,
             speed_min_pct: 5,
             speed_min_secs: 150,
             throttle_enabled: true,
@@ -164,11 +166,10 @@ impl Default for Settings {
     }
 }
 
-/// Parses settings from properties text. `maxConnections` wins over the legacy
-/// key `speedMaxConn` regardless of line order, so old files keep working.
+/// Parses settings from properties text. Unknown keys (including the removed
+/// `maxConnections` / `speedMaxConn` keys) are ignored.
 fn parse_settings(text: &str) -> Settings {
     let mut s = Settings::default();
-    let mut new_key_seen = false;
     for line in text.lines() {
         let line = line.trim();
         let mut kv = line.splitn(2, '=');
@@ -179,16 +180,6 @@ fn parse_settings(text: &str) -> Settings {
             "autoOpenCaptcha" => s.auto_open_captcha = v != "false",
             "speedWatchdogEnabled" => s.speed_watchdog_enabled = v != "false",
             "speedMaxKibs" => s.speed_max_kibs = pi(4096).max(128),
-            "maxConnections" => {
-                s.max_connections = clamp_max_connections(pi(MAX_CONN_DEFAULT));
-                new_key_seen = true;
-            }
-            // Legacy key, kept as a fallback for settings files written by older versions.
-            "speedMaxConn" => {
-                if !new_key_seen {
-                    s.max_connections = clamp_max_connections(pi(MAX_CONN_DEFAULT));
-                }
-            }
             "speedMinPct" => s.speed_min_pct = pi(5).clamp(1, 100),
             "speedMinSecs" => s.speed_min_secs = pi(150).max(10),
             "throttleEnabled" => s.throttle_enabled = v != "false",
@@ -209,8 +200,7 @@ impl Settings {
         format!(
             "maxAutoRetries={}\nautoOpenCaptcha={}\n\
              speedWatchdogEnabled={}\nspeedMaxKibs={}\n\
-             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n\
-             maxConnections={}\n",
+             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n",
             self.max_auto_retries,
             self.auto_open_captcha,
             self.speed_watchdog_enabled,
@@ -219,7 +209,6 @@ impl Settings {
             self.speed_min_secs,
             self.throttle_enabled,
             self.throttle_max_kibs,
-            self.max_connections,
         )
     }
 
@@ -719,10 +708,11 @@ async fn throttle_wait(shared: &Arc<Shared>, n: usize) {
 
 async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let conc = shared.active_conns.fetch_add(1, Ordering::SeqCst) + 1;
-    // Held for the whole function: the counter is decremented on every exit path.
+    // Counted while the stream is open (shown in the GUI status line); the
+    // guard decrements the counter again on every exit path. There is no
+    // connection limit: every connection gets its own Tor circuit instead.
+    let _conc = shared.active_conns.fetch_add(1, Ordering::SeqCst) + 1;
     let _conn_guard = ConnGuard(shared.clone());
-    let max_conn = shared.settings.lock().unwrap().max_connections.max(1) as usize;
     let res: anyhow::Result<()> = async {
         down.set_nodelay(true)?;
         // 1) Greeting.
@@ -767,12 +757,6 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         let mut pb = [0u8; 2];
         down.read_exact(&mut pb).await?;
         let port = u16::from_be_bytes(pb);
-        // Soft cap on concurrent streams.
-        if conc > max_conn {
-            shared.log(format!("Max connections reached ({conc}/{max_conn}) -> stream for {host} rejected."));
-            down.write_all(&[0x05, 0x05, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            return Ok(());
-        }
         // Wait instead of rejecting: while arti is bootstrapping (no circuits yet) an
         // immediate error would make JD ban the proxy per host, and then no traffic
         // flows at all. Wait up to 120 s for ready identities before connecting.
@@ -788,8 +772,10 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             waited += 1;
         }
-        // Up to 3 attempts on different relays: if a fresh circuit fails, take the
-        // next one instead of returning an error right away.
+        // Every connection gets its own fresh circuit: each attempt derives a new
+        // isolated client from the selected relay identity, so streams never share
+        // a circuit. Up to 3 attempts on different relays: if a fresh circuit
+        // fails, take the next one instead of returning an error right away.
         let epoch = shared.epoch.load(Ordering::SeqCst);
         let start = (java_hash(&host.to_lowercase()) as i64 + epoch as i64).rem_euclid(RELAY_COUNT as i64) as usize;
         let mut attempt_order: Vec<usize> = (0..RELAY_COUNT).map(|a| (start + a) % RELAY_COUNT).collect();
@@ -802,15 +788,16 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             if tried >= 3 {
                 break;
             }
-            let Some(identity) = shared.identities.lock().unwrap()[idx].clone() else {
+            let Some(parent) = shared.identities.lock().unwrap()[idx].clone() else {
                 continue;
             };
             tried += 1;
             shared.health[idx].hits.fetch_add(1, Ordering::SeqCst);
-            match tokio::time::timeout(Duration::from_secs(45), identity.connect((host.as_str(), port))).await {
+            let fresh = parent.isolated_client();
+            match tokio::time::timeout(Duration::from_secs(45), fresh.connect((host.as_str(), port))).await {
                 Ok(Ok(s)) => {
                     shared.health[idx].fails.store(0, Ordering::SeqCst);
-                    connected = Some((idx, identity, s));
+                    connected = Some((idx, fresh, s));
                     break;
                 }
                 Ok(Err(e)) => {
@@ -837,38 +824,153 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         // monitoring; copy_bidirectional only reports at the end of the stream).
         let counter = &shared.health[idx].bytes;
         let t0 = std::time::Instant::now();
+        // Keepalive state, shared by both pump directions: bytes forwarded on this
+        // stream, wall time spent waiting in the global throttle, the last
+        // activity timestamp, and the kick signal that ends both directions at
+        // once. Kicks are clean breaks (never a relay failure): JDownloader
+        // re-opens connections on its own when it still needs them.
+        let stream_bytes = Arc::new(AtomicU64::new(0));
+        let throttled_micros = Arc::new(AtomicU64::new(0));
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let kick_done = Arc::new(AtomicBool::new(false));
+        let (kick_tx, kick_rx) = tokio::sync::watch::channel(false);
+        // Log a kick exactly once per stream, then signal both directions to end.
+        let log_kick = |msg: String| {
+            if !kick_done.swap(true, Ordering::SeqCst) {
+                shared.log(msg);
+            }
+            let _ = kick_tx.send(true);
+        };
+        // Throughput without throttled waits: the global throttle must not make a
+        // stream look slow, or the keepalive would kick streams the throttle
+        // itself slowed down.
+        let effective_age_secs = || {
+            (t0.elapsed().as_secs_f64()
+                - throttled_micros.load(Ordering::SeqCst) as f64 / 1_000_000.0)
+                .max(0.0)
+        };
         let pump: anyhow::Result<()> = async {
             let (mut dr, mut dw) = tokio::io::split(down);
             let (mut ur, mut uw) = tokio::io::split(up);
+            // Idle is measured across both directions: a download keeps
+            // client->server quiet for hours, so a read timeout only kicks when
+            // the other direction has been silent too. A kick ends both pump
+            // directions at once via the watch channel.
+            let mut kick_rx_up = kick_rx.clone();
             let up_task = async {
                 use tokio::io::AsyncWriteExt as _;
                 let mut buf = vec![0u8; 32768];
                 loop {
-                    let n = dr.read(&mut buf).await?;
-                    if n == 0 {
-                        let _ = uw.shutdown().await;
-                        break;
+                    let read = tokio::time::timeout(
+                        Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS),
+                        dr.read(&mut buf),
+                    );
+                    tokio::select! {
+                        _ = kick_rx_up.changed() => break,
+                        res = read => {
+                            let n = match res {
+                                Err(_) => {
+                                    // Only stale if the other direction is silent too:
+                                    // a download keeps client->server quiet for hours.
+                                    let idle_ms = (t0.elapsed().as_millis() as u64)
+                                        .saturating_sub(last_activity_ms.load(Ordering::SeqCst));
+                                    if idle_ms < STREAM_IDLE_TIMEOUT_SECS * 1000 {
+                                        continue;
+                                    }
+                                    log_kick(format!(
+                                        "Stream {host}:{port} kicked (idle over {STREAM_IDLE_TIMEOUT_SECS}s)."
+                                    ));
+                                    let _ = uw.shutdown().await;
+                                    break;
+                                }
+                                Ok(Err(e)) => return Err(e.into()),
+                                Ok(Ok(0)) => {
+                                    let _ = uw.shutdown().await;
+                                    break;
+                                }
+                                Ok(Ok(n)) => n,
+                            };
+                            last_activity_ms.store(t0.elapsed().as_millis() as u64, Ordering::SeqCst);
+                            let w0 = std::time::Instant::now();
+                            throttle_wait(&shared, n).await;
+                            throttled_micros.fetch_add(
+                                w0.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                                Ordering::SeqCst,
+                            );
+                            uw.write_all(&buf[..n]).await?;
+                            uw.flush().await?;
+                            counter.fetch_add(n as u64, Ordering::SeqCst);
+                            let sent = stream_bytes.fetch_add(n as u64, Ordering::SeqCst) + n as u64;
+                            let age = effective_age_secs();
+                            if stream_too_slow(age, sent) {
+                                log_kick(format!(
+                                    "Stream {host}:{port} kicked (too slow: {:.1} KiB/s average).",
+                                    sent as f64 / age.max(0.1) / 1024.0
+                                ));
+                                let _ = uw.shutdown().await;
+                                break;
+                            }
+                        }
                     }
-                    throttle_wait(&shared, n).await;
-                    uw.write_all(&buf[..n]).await?;
-                    uw.flush().await?;
-                    counter.fetch_add(n as u64, Ordering::SeqCst);
                 }
                 Ok::<(), anyhow::Error>(())
             };
+            let mut kick_rx_down = kick_rx.clone();
             let down_task = async {
                 use tokio::io::AsyncWriteExt as _;
                 let mut buf = vec![0u8; 32768];
                 loop {
-                    let n = ur.read(&mut buf).await?;
-                    if n == 0 {
-                        let _ = dw.shutdown().await;
-                        break;
+                    let read = tokio::time::timeout(
+                        Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS),
+                        ur.read(&mut buf),
+                    );
+                    tokio::select! {
+                        _ = kick_rx_down.changed() => break,
+                        res = read => {
+                            let n = match res {
+                                Err(_) => {
+                                    // Only stale if the other direction is silent too:
+                                    // an upload keeps server->client quiet for hours.
+                                    let idle_ms = (t0.elapsed().as_millis() as u64)
+                                        .saturating_sub(last_activity_ms.load(Ordering::SeqCst));
+                                    if idle_ms < STREAM_IDLE_TIMEOUT_SECS * 1000 {
+                                        continue;
+                                    }
+                                    log_kick(format!(
+                                        "Stream {host}:{port} kicked (idle over {STREAM_IDLE_TIMEOUT_SECS}s)."
+                                    ));
+                                    let _ = dw.shutdown().await;
+                                    break;
+                                }
+                                Ok(Err(e)) => return Err(e.into()),
+                                Ok(Ok(0)) => {
+                                    let _ = dw.shutdown().await;
+                                    break;
+                                }
+                                Ok(Ok(n)) => n,
+                            };
+                            last_activity_ms.store(t0.elapsed().as_millis() as u64, Ordering::SeqCst);
+                            let w0 = std::time::Instant::now();
+                            throttle_wait(&shared, n).await;
+                            throttled_micros.fetch_add(
+                                w0.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                                Ordering::SeqCst,
+                            );
+                            dw.write_all(&buf[..n]).await?;
+                            dw.flush().await?;
+                            counter.fetch_add(n as u64, Ordering::SeqCst);
+                            let sent = stream_bytes.fetch_add(n as u64, Ordering::SeqCst) + n as u64;
+                            let age = effective_age_secs();
+                            if stream_too_slow(age, sent) {
+                                log_kick(format!(
+                                    "Stream {host}:{port} kicked (too slow: {:.1} KiB/s average).",
+                                    sent as f64 / age.max(0.1) / 1024.0
+                                ));
+                                let _ = dw.shutdown().await;
+                                break;
+                            }
+                        }
                     }
-                    throttle_wait(&shared, n).await;
-                    dw.write_all(&buf[..n]).await?;
-                    dw.flush().await?;
-                    counter.fetch_add(n as u64, Ordering::SeqCst);
                 }
                 Ok::<(), anyhow::Error>(())
             };
@@ -1506,7 +1608,6 @@ fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize
 struct GuiApp {
     shared: Arc<Shared>,
     mb_field: String,
-    conn_field: String,
     pct_field: String,
     secs_field: String,
     max_field: String,
@@ -1515,11 +1616,10 @@ struct GuiApp {
 
 impl GuiApp {
     fn new(shared: Arc<Shared>) -> Self {
-        let (mb, mc, pct, secs, max, thr) = {
+        let (mb, pct, secs, max, thr) = {
             let g = shared.settings.lock().unwrap();
             (
                 format!("{:.1}", g.speed_max_kibs as f64 / 1024.0),
-                g.max_connections.to_string(),
                 g.speed_min_pct.to_string(),
                 g.speed_min_secs.to_string(),
                 g.max_auto_retries.to_string(),
@@ -1529,7 +1629,6 @@ impl GuiApp {
         Self {
             shared,
             mb_field: mb,
-            conn_field: mc,
             pct_field: pct,
             secs_field: secs,
             max_field: max,
@@ -1555,30 +1654,17 @@ impl GuiApp {
         *self.shared.speed_watch_info.lock().unwrap() = "OK".to_string();
         self.shared.log(format!("Speed watchdog set: reference {kibs} KiB/s, min {pct}%, {secs}s."));
     }
-
-    fn apply_max_connections(&mut self) {
-        let mc = self
-            .conn_field
-            .parse::<i64>()
-            .unwrap_or(MAX_CONN_DEFAULT);
-        let mc = clamp_max_connections(mc);
-        self.shared.settings.lock().unwrap().max_connections = mc;
-        self.shared.settings.lock().unwrap().save();
-        self.conn_field = mc.to_string();
-        self.shared.log(format!("Max connections set: {mc} (applies immediately)."));
-    }
 }
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (jd_status, jd_queue, jd_error, recon, watch, active, max_conn, bootstrap, thr) = {
+        let (jd_status, jd_queue, jd_error, recon, watch, active, bootstrap, thr) = {
             let s = self.shared.settings.lock().unwrap();
             let thr = if s.throttle_enabled {
                 format!("throttle {:.1} MB/s", s.throttle_max_kibs as f64 / 1024.0)
             } else {
                 "throttle off".to_string()
             };
-            let max_conn = s.max_connections.max(1);
             (
                 self.shared.jd_status.lock().unwrap().clone(),
                 self.shared.jd_queue.lock().unwrap().clone(),
@@ -1586,7 +1672,6 @@ impl eframe::App for GuiApp {
                 self.shared.last_reconnect_info.lock().unwrap().clone(),
                 self.shared.speed_watch_info.lock().unwrap().clone(),
                 self.shared.active_conns.load(Ordering::SeqCst),
-                max_conn,
                 self.shared.bootstrap_info.lock().unwrap().clone(),
                 thr,
             )
@@ -1596,7 +1681,7 @@ impl eframe::App for GuiApp {
             ui.label(format!("arti: {bootstrap}"));
             ui.label(format!("JD: {jd_status} | {jd_queue}"));
             ui.label(format!("JD error: {jd_error} | Reconnect: {recon}"));
-            ui.label(format!("Watchdog: {watch} | {thr} | {active}/{max_conn} connections"));
+            ui.label(format!("Watchdog: {watch} | {thr} | {active} active connections"));
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Relay identities (logical, isolated arti clients)");
@@ -1663,16 +1748,21 @@ impl eframe::App for GuiApp {
                 self.shared.settings.lock().unwrap().save();
             }
             ui.horizontal(|ui| {
-                ui.label("Max connections:").on_hover_text(
-                    "Maximum number of concurrent proxy streams (1-500). When the limit is \
-                     exceeded, new SOCKS requests are answered with \"connection refused\" (0x05). \
-                     Applies immediately, no restart needed. Keep JDownloader's own limits \
-                     (simultaneous downloads and connections per download) at or below this value.",
-                );
-                ui.text_edit_singleline(&mut self.conn_field);
-                if ui.button("Apply").clicked() {
-                    self.apply_max_connections();
-                }
+                ui.label("Keepalive:").on_hover_text(format!(
+                    "Transport hygiene per connection, always on and not configurable: a stream \
+                     that stays silent for {idle} s in both directions is closed as stale, and a \
+                     stream that averages below ~{floor} KiB/s after the first {grace:.0} s is \
+                     closed as too slow (throttled waits do not count). JDownloader re-opens \
+                     connections on its own when it still needs them.",
+                    idle = STREAM_IDLE_TIMEOUT_SECS,
+                    floor = STREAM_SLOW_FLOOR_BPS / 1024.0,
+                    grace = STREAM_GRACE_SECS,
+                ));
+                ui.label(format!(
+                    "idle {idle} s / slow < {floor:.0} KiB/s: kick",
+                    idle = STREAM_IDLE_TIMEOUT_SECS,
+                    floor = STREAM_SLOW_FLOOR_BPS / 1024.0,
+                ));
             });
             ui.horizontal(|ui| {
                 let mut thr_on = self.shared.settings.lock().unwrap().throttle_enabled;
@@ -1803,53 +1893,39 @@ mod tests {
     }
 
     #[test]
-    fn max_connections_defaults_to_100() {
-        let s = parse_settings("");
-        assert_eq!(s.max_connections, 100);
-    }
-
-    #[test]
-    fn max_connections_reads_new_key_and_clamps() {
-        assert_eq!(parse_settings("maxConnections=50\n").max_connections, 50);
-        assert_eq!(parse_settings("maxConnections=1\n").max_connections, 1);
-        assert_eq!(parse_settings("maxConnections=500\n").max_connections, 500);
-        // Out of range values are clamped into 1..=500.
-        assert_eq!(parse_settings("maxConnections=0\n").max_connections, 1);
-        assert_eq!(parse_settings("maxConnections=-20\n").max_connections, 1);
-        assert_eq!(parse_settings("maxConnections=9999\n").max_connections, 500);
-        // Unparseable values fall back to the default.
-        assert_eq!(parse_settings("maxConnections=lots\n").max_connections, 100);
-        assert_eq!(parse_settings("maxConnections=\n").max_connections, 100);
-    }
-
-    #[test]
-    fn max_connections_keeps_legacy_key_as_fallback() {
-        assert_eq!(parse_settings("speedMaxConn=42\n").max_connections, 42);
-        assert_eq!(parse_settings("speedMaxConn=0\n").max_connections, 1);
-        assert_eq!(parse_settings("speedMaxConn=9999\n").max_connections, 500);
-    }
-
-    #[test]
-    fn max_connections_new_key_wins_regardless_of_order() {
-        assert_eq!(
-            parse_settings("speedMaxConn=42\nmaxConnections=77\n").max_connections,
-            77
-        );
-        assert_eq!(
-            parse_settings("maxConnections=77\nspeedMaxConn=42\n").max_connections,
-            77
-        );
-    }
-
-    #[test]
-    fn max_connections_serializes_new_key_only() {
-        let mut s = Settings::default();
-        s.max_connections = 250;
+    fn removed_connection_keys_are_ignored() {
+        // `maxConnections` / `speedMaxConn` no longer exist: old files keep parsing,
+        // the keys are skipped, and the remaining keys still apply.
+        let s = parse_settings("maxConnections=10\nspeedMaxConn=20\nmaxAutoRetries=5\n");
+        assert_eq!(s.max_auto_retries, 5);
         let text = s.serialize();
-        assert!(text.contains("maxConnections=250\n"));
+        assert!(!text.contains("maxConnections"));
         assert!(!text.contains("speedMaxConn"));
-        // Round trip: the written file parses back to the same value.
-        assert_eq!(parse_settings(&text).max_connections, 250);
+    }
+
+    #[test]
+    fn settings_serialize_round_trip() {
+        let mut s = Settings::default();
+        s.throttle_max_kibs = 2048;
+        s.speed_min_pct = 7;
+        let text = s.serialize();
+        let back = parse_settings(&text);
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn stream_too_slow_needs_grace_and_floor() {
+        // Inside the grace period nothing is ever too slow, even at zero bytes.
+        assert!(!stream_too_slow(0.0, 0));
+        assert!(!stream_too_slow(STREAM_GRACE_SECS, 0));
+        // Past the grace period the average must clear the floor.
+        let floor_bps = STREAM_SLOW_FLOOR_BPS;
+        assert!(!stream_too_slow(120.0, (120.0 * floor_bps) as u64));
+        assert!(!stream_too_slow(120.0, (120.0 * floor_bps) as u64 + 1024));
+        // Below the floor: too slow.
+        assert!(stream_too_slow(120.0, 0));
+        assert!(stream_too_slow(61.0, 1024));
+        assert!(stream_too_slow(3600.0, (3600.0 * floor_bps) as u64 - 1));
     }
 
     #[test]

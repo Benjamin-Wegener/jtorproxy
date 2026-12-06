@@ -10,12 +10,15 @@ it works much better.
 
 ## What it does
 
-- SOCKS5 listener on `127.0.0.1:9999`, spread over 10 isolated Tor identities (separate circuits)
+- SOCKS5 listener on `127.0.0.1:9999`: every connection gets its own fresh Tor circuit
+  (a new isolated client per stream, spread over 10 relay identities), with a per-stream
+  keepalive that closes stale or persistently slow connections
 - Reconnect endpoint `http://127.0.0.1:9998/reconnect` for JDownloader (LiveHeader): every call
   builds fresh circuits
 - Writes the JDownloader proxy and reconnect configuration, and starts JDownloader if needed
-- Stall detection (rotates circuits when nothing flows despite a queue), per-relay health checks
-  and an optional speed watchdog that restarts JDownloader after sustained low throughput
+- Stall detection (rotates circuits when nothing flows despite a queue), health tracking
+  for the 10 relay identities (failing relays are avoided for new streams) and an
+  optional speed watchdog that restarts JDownloader after sustained low throughput
 - Optional global throttle, Markdown export of the JDownloader link list, captcha URLs are
   opened in Tor Browser only
 - Small GUI with status, relay table, settings and a debug log
@@ -83,11 +86,13 @@ Back up your `cfg/` folder first if you care about your current JDownloader sett
 | `speedMinSecs` | `150` | Seconds below the threshold before a restart |
 | `throttleEnabled` | `true` | Limit the total proxy throughput |
 | `throttleMaxKibs` | `4096` | Throttle limit (KiB/s) |
-| `maxConnections` | `100` | Maximum concurrent proxy streams (1-500); extra streams get a SOCKS "connection refused" reply. The legacy key `speedMaxConn` is still read as a fallback but no longer written. |
 
-Set JDownloader's own limits at or below `maxConnections`: the maximum simultaneous
-downloads and the connections per download multiply into proxy streams, so if JDownloader
-is allowed more streams than the proxy accepts, its extra connection attempts are refused.
+There is deliberately no connection limit: every SOCKS connection gets its own fresh
+Tor circuit, and each stream has a keepalive (stale streams with no data for 90 s and
+streams averaging below ~2 KiB/s after the first 60 s are closed; JDownloader re-opens
+connections on its own when it still needs them). Because parallel connections to the
+same host end up on different exits, prefer one connection per download in JDownloader
+if a host requires a stable IP across connections.
 
 ## Security audit: does everything go through Tor?
 
@@ -97,7 +102,8 @@ translated; the data path was not changed.
 
 ### Source code
 
-- **Data path:** every connection goes through `identity.connect((host, port))` (arti).
+- **Data path:** every connection goes through `fresh.connect((host, port))` (arti), where
+  `fresh` is a newly isolated client per stream, so streams never share a circuit.
   Host names are resolved by the Tor exit, so there are no local DNS lookups. The pump only
   copies bytes between the client and the Tor stream.
 - **Sockets:** there are no direct outbound sockets. The listeners (`:9999`, `:9998`) bind to
