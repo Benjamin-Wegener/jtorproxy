@@ -4,9 +4,9 @@
 //! * A pool of logical relay identities behind a single SOCKS5 listener on
 //!   127.0.0.1:9999. Circuit isolation is configurable: per-host mode (default)
 //!   pins one exit per destination host with a fixed pool of 10 relays,
-//!   per-connection mode gives every stream its own fresh Tor circuit and scales
-//!   the pool to at least downloads x chunks per download. Relay selection
-//!   stays sticky per host hash + epoch.
+//!   per-connection mode gives every stream its own fresh Tor circuit and grows
+//!   the pool gradually toward at least downloads x chunks per download.
+//!   Relay selection stays sticky per host hash + epoch.
 //! * Reconnect endpoint http://127.0.0.1:9998/reconnect for JDownloader (LiveHeader):
 //!   every call builds fresh circuits.
 //! * JDownloader control: writes the reconnect/proxy configuration, starts/restarts JD.
@@ -63,9 +63,7 @@ fn desired_relay_count(s: &Settings) -> usize {
     }
 }
 const RELAY_MAX_FAILS: u64 = 5;
-const RELAY_SLOW_TICKS: u64 = 36; // 36 x 5 s = 180 s of almost no throughput despite a queue
 const RELAY_BAN_MS: u64 = 5 * 60 * 1000;
-const RELAY_SLOW_KIBS: f64 = 2.0;
 // Per-connection keepalive: grace period with no kicks, idle read timeout
 // (stale streams), and minimum average throughput afterwards (slow streams).
 const STREAM_GRACE_SECS: f64 = 60.0;
@@ -312,7 +310,6 @@ impl Settings {
 // --------------------------------------------------------------- Shared state
 struct RelayHealth {
     fails: AtomicU64,
-    slow_ticks: AtomicU64,
     banned_until_ms: AtomicI64,
     bytes: AtomicU64,
     hits: AtomicU64,
@@ -323,7 +320,6 @@ impl RelayHealth {
     fn new() -> Self {
         Self {
             fails: AtomicU64::new(0),
-            slow_ticks: AtomicU64::new(0),
             banned_until_ms: AtomicI64::new(0),
             bytes: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -387,9 +383,10 @@ struct Shared {
 impl Shared {
     fn new() -> Arc<Self> {
         let settings = Settings::load();
-        // Health is pre-allocated for the largest possible pool; only the
-        // leading `desired_relay_count` entries are used.
-        let pool = desired_relay_count(&settings);
+        // Health is pre-allocated for the largest possible pool. The pool
+        // itself starts at the floor and grows one identity per monitor tick
+        // toward the target while demand exceeds it: the configured maximum
+        // is reached slowly, never in a jump.
         Arc::new(Self {
             settings: Mutex::new(settings),
             log_lines: Mutex::new(Vec::new()),
@@ -398,7 +395,7 @@ impl Shared {
                 last: std::time::Instant::now(),
             }),
             tor: Mutex::new(None),
-            identities: Mutex::new((0..pool).map(|_| None).collect()),
+            identities: Mutex::new((0..MIN_RELAYS).map(|_| None).collect()),
             host_clients: Mutex::new(HashMap::new()),
             epoch: AtomicU64::new(0),
             health: (0..MAX_RELAYS).map(|_| RelayHealth::new()).collect(),
@@ -523,13 +520,15 @@ async fn bootstrap_tor(shared: &Arc<Shared>) {
     shared.log(format!("arti Tor client ready ({n} isolated relay identities)."));
 }
 
-/// (Re)builds the relay pool at the currently desired size with fresh
-/// isolated identities, so isolation and JD-limit changes apply on the next
-/// rotation without a restart.
+/// Rebuilds the pool with fresh isolated identities. Shrinks to the currently
+/// desired size (a lowered limit), but never grows in a jump: regrowth toward
+/// the target happens one identity per monitor tick (see monitor_loop).
 fn reset_identities(shared: &Arc<Shared>, handle: &ArtiHandle) {
     let want = desired_relay_count(&shared.settings.lock().unwrap());
     let mut ids = shared.identities.lock().unwrap();
-    ids.resize_with(want, || None);
+    if ids.len() > want {
+        ids.truncate(want);
+    }
     for slot in ids.iter_mut() {
         *slot = Some(handle.isolated_client());
     }
@@ -541,9 +540,13 @@ fn rotate_circuits(shared: &Arc<Shared>, reason: &str) {
     if let Some(handle) = client_opt.as_ref() {
         reset_identities(shared, handle);
     } else {
-        // No Tor client yet: still resize the pool so bootstrap fills it.
+        // No Tor client yet: shrink only, so bootstrap starts small and the
+        // pool grows gradually instead of jumping to the target.
         let want = desired_relay_count(&shared.settings.lock().unwrap());
-        shared.identities.lock().unwrap().resize_with(want, || None);
+        let mut ids = shared.identities.lock().unwrap();
+        if ids.len() > want {
+            ids.truncate(want);
+        }
     }
     drop(client_opt);
     // Drop cached per-host exits as well, or reconnects would keep the old ones.
@@ -820,7 +823,6 @@ fn quarantine(shared: &Arc<Shared>, idx: usize, reason: &str) {
     shared.health[idx]
         .banned_until_ms
         .store(now + RELAY_BAN_MS as i64, Ordering::SeqCst);
-    shared.health[idx].slow_ticks.store(0, Ordering::SeqCst);
     // Only advance the epoch: traffic avoids this relay immediately while the
     // circuits of the other relays stay intact (no rebuild storm like a full rotation).
     shared.epoch.fetch_add(1, Ordering::SeqCst);
@@ -1471,44 +1473,31 @@ async fn monitor_loop(shared: Arc<Shared>) {
         *shared.jd_queue.lock().unwrap() = read_queue_summary();
         let queue_n: i64 = shared.jd_queue.lock().unwrap()
             .split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        // Total throughput over one tick, then comparative slowness detection.
-        // Synced over the full pre-allocated health vec so the previous values
-        // never go stale when the pool resizes; only active relays are judged.
-        let pool = shared.identities.lock().unwrap().len();
-        let mut deltas = vec![0u64; MAX_RELAYS];
+        // Total throughput over one tick. Idle relays are normal (the pool is
+        // standby capacity, traffic sticks to a few relays), so there is no
+        // comparative quarantine anymore: only real connect failures ban a
+        // relay (see record_fail). No knee-jerk reactions.
         let mut total_delta: u64 = 0;
         for i in 0..MAX_RELAYS {
             let cur = shared.health[i].bytes.load(Ordering::SeqCst);
             let mut prev = shared.health[i].prev_health_bytes.lock().unwrap();
             let delta = cur.saturating_sub(*prev);
             *prev = cur;
-            deltas[i] = delta;
             total_delta += delta;
         }
         let total_kib = total_delta as f64 / 10240.0; // ~5 s tick
-        // Per-relay slowness detection is purely comparative: quarantine only if
-        // visible traffic flows overall (>= 10 KiB/s) but this relay is nearly
-        // idle (< 0.5 KiB/s) despite hits. If everything just trickles, Tor as a
-        // whole is slow and no single relay is to blame; a rebuild storm would make
-        // everything even slower.
-        if alive && queue_n > 0 && total_kib >= 10.0 {
-            for i in 0..pool {
-                let kib = deltas[i] as f64 / 10240.0;
-                let hits = shared.health[i].hits.load(Ordering::SeqCst);
-                let banned = now_ms() < shared.health[i].banned_until_ms.load(Ordering::SeqCst);
-                if hits > 3 && kib < 0.5 && !banned {
-                    let t = shared.health[i].slow_ticks.fetch_add(1, Ordering::SeqCst) + 1;
-                    if t + 1 >= RELAY_SLOW_TICKS {
-                        shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
-                        quarantine(&shared, i, &format!("outlier ({kib:.1} KiB/s at {total_kib:.1} total)"));
-                    }
-                } else if kib >= RELAY_SLOW_KIBS {
-                    shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
+        // Grow the relay pool slowly toward the configured target while demand
+        // exceeds it: one fresh identity per tick, never a jump. Shrinking (a
+        // lowered limit) happens on the next circuit rotation instead.
+        {
+            let want = desired_relay_count(&shared.settings.lock().unwrap());
+            let have = shared.identities.lock().unwrap().len();
+            let demand = shared.active_conns.load(Ordering::SeqCst);
+            if have < want && demand >= have {
+                if let Some(handle) = shared.tor.lock().unwrap().clone() {
+                    shared.identities.lock().unwrap().push(Some(handle.isolated_client()));
+                    shared.log(format!("Relay pool growing ({}/{want}): demand exceeds pool.", have + 1));
                 }
-            }
-        } else {
-            for i in 0..pool {
-                shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
             }
         }
         // Stall: only rotate on absolutely zero progress for 60 s. Trickling traffic

@@ -11,9 +11,10 @@ it works much better.
 ## What it does
 
 - SOCKS5 listener on `127.0.0.1:9999`: one Tor circuit per destination host by default
-  (configurable: one per connection), so chunked downloads keep a stable exit IP.
-  In per-connection mode the relay pool scales to at least
-  `jdMaxDownloads` x `jdMaxChunks` identities. A per-stream keepalive closes
+  (configurable: one per connection), so chunked downloads keep a stable exit IP. In
+  per-connection mode the relay pool grows gradually toward at least
+  `jdMaxDownloads` x `jdMaxChunks` identities (one new identity per monitor tick
+  while demand exceeds the pool, never in a jump). A per-stream keepalive closes
   stale or persistently slow connections
 - Reconnect endpoint `http://127.0.0.1:9998/reconnect` for JDownloader (LiveHeader): every call
   builds fresh circuits
@@ -88,7 +89,7 @@ Back up your `cfg/` folder first if you care about your current JDownloader sett
 | `speedMinSecs` | `150` | Seconds below the threshold before a restart |
 | `throttleEnabled` | `true` | Limit the total proxy throughput |
 | `throttleMaxKibs` | `4096` | Throttle limit (KiB/s) |
-| `isolationMode` | `per-host` | Circuit isolation: `per-host` (one exit per destination host, 10 relays) or `per-connection` (own exit per stream, pool scaled to at least `jdMaxDownloads` x `jdMaxChunks`) |
+| `isolationMode` | `per-host` | Circuit isolation: `per-host` (one exit per destination host, fixed pool of 10) or `per-connection` (own exit per stream, pool grows gradually to at least `jdMaxDownloads` x `jdMaxChunks`) |
 | `jdMaxDownloads` | _(from JD)_ | Max simultaneous downloads in JDownloader (1-20); the proxy writes this into JDownloader's `maxsimultanedownloads` |
 | `jdMaxChunks` | _(from JD)_ | Connections (chunks) per download in JDownloader (1-20); the proxy writes this into JDownloader's `maxchunksperfile` |
 
