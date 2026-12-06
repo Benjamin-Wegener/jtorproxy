@@ -1899,7 +1899,15 @@ impl eframe::App for GuiApp {
             ui.label(format!("Watchdog: {watch} | {thr} | {active} active connections"));
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Relay identities (logical, isolated arti clients)");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+            let quarantined = (0..pool_n)
+                .filter(|&i| now_ms() < self.shared.health[i].banned_until_ms.load(Ordering::SeqCst))
+                .count();
+            egui::CollapsingHeader::new(format!(
+                "Relay identities: {pool_n} total, {quarantined} quarantined (click to expand)"
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
             egui::Grid::new("relays").striped(true).show(ui, |ui| {
                 ui.label("Relay");
                 ui.label("Status");
@@ -1914,6 +1922,7 @@ impl eframe::App for GuiApp {
                     ui.label(format!("{}", self.shared.health[i].bytes.load(Ordering::SeqCst)));
                     ui.end_row();
                 }
+            });
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -2071,11 +2080,12 @@ impl eframe::App for GuiApp {
                 }
             });
             ui.separator();
-            ui.label("Debug log:");
+            ui.label("Debug log (scrolls separately):");
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 for line in self.shared.log_lines.lock().unwrap().iter() {
                     ui.monospace(line);
                 }
+            });
             });
         });
         ctx.request_repaint_after(Duration::from_secs(2));
