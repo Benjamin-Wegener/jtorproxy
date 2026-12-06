@@ -1,10 +1,12 @@
 //! jtorproxy: a local SOCKS5 proxy that routes JDownloader through Tor, using an
 //! embedded Rust Tor client (arti-client). No external `tor` binary is needed.
 //!
-//! * 10 logical relay identities behind a single SOCKS5 listener on 127.0.0.1:9999.
-//!   Circuit isolation is configurable: per-host mode (default) pins one exit per
-//!   destination host, per-connection mode gives every stream its own fresh Tor
-//!   circuit. Relay selection stays sticky per host hash + epoch.
+//! * A pool of logical relay identities behind a single SOCKS5 listener on
+//!   127.0.0.1:9999. Circuit isolation is configurable: per-host mode (default)
+//!   pins one exit per destination host with a fixed pool of 10 relays,
+//!   per-connection mode gives every stream its own fresh Tor circuit and scales
+//!   the pool to at least downloads x chunks per download. Relay selection
+//!   stays sticky per host hash + epoch.
 //! * Reconnect endpoint http://127.0.0.1:9998/reconnect for JDownloader (LiveHeader):
 //!   every call builds fresh circuits.
 //! * JDownloader control: writes the reconnect/proxy configuration, starts/restarts JD.
@@ -44,7 +46,22 @@ type ArtiHandle = Arc<TorClient<PreferredRuntime>>;
 const HOST: &str = "127.0.0.1";
 const LISTEN_PORT: u16 = 9999;
 const RECONNECT_PORT: u16 = 9998;
-const RELAY_COUNT: usize = 10;
+/// Relay pool floor: per-host mode always uses this many relay identities.
+const MIN_RELAYS: usize = 10;
+/// Relay pool ceiling: 20 max downloads x 20 max chunks per download.
+const MAX_RELAYS: usize = 400;
+
+/// Desired relay pool size: per-connection mode scales with JDownloader
+/// concurrency (at least downloads x chunks, at least MIN_RELAYS), per-host
+/// mode uses the fixed floor.
+fn desired_relay_count(s: &Settings) -> usize {
+    if s.isolation == IsolationMode::PerConnection {
+        let need = (s.jd_max_downloads.max(1) * s.jd_max_chunks.max(1)) as usize;
+        need.clamp(MIN_RELAYS, MAX_RELAYS)
+    } else {
+        MIN_RELAYS
+    }
+}
 const RELAY_MAX_FAILS: u64 = 5;
 const RELAY_SLOW_TICKS: u64 = 36; // 36 x 5 s = 180 s of almost no throughput despite a queue
 const RELAY_BAN_MS: u64 = 5 * 60 * 1000;
@@ -369,18 +386,22 @@ struct Shared {
 
 impl Shared {
     fn new() -> Arc<Self> {
+        let settings = Settings::load();
+        // Health is pre-allocated for the largest possible pool; only the
+        // leading `desired_relay_count` entries are used.
+        let pool = desired_relay_count(&settings);
         Arc::new(Self {
-            settings: Mutex::new(Settings::load()),
+            settings: Mutex::new(settings),
             log_lines: Mutex::new(Vec::new()),
             throttle: Mutex::new(ThrottleState {
                 tokens: 0.0,
                 last: std::time::Instant::now(),
             }),
             tor: Mutex::new(None),
-            identities: Mutex::new((0..RELAY_COUNT).map(|_| None).collect()),
+            identities: Mutex::new((0..pool).map(|_| None).collect()),
             host_clients: Mutex::new(HashMap::new()),
             epoch: AtomicU64::new(0),
-            health: (0..RELAY_COUNT).map(|_| RelayHealth::new()).collect(),
+            health: (0..MAX_RELAYS).map(|_| RelayHealth::new()).collect(),
             active_conns: AtomicUsize::new(0),
             auto_retry_count: Mutex::new(0),
             max_retries_reached: Mutex::new(false),
@@ -496,24 +517,33 @@ async fn bootstrap_tor(shared: &Arc<Shared>) {
     }
     progress.abort();
     *shared.bootstrap_info.lock().unwrap() = "Bootstrap 100%: ready".to_string();
-    {
-        let mut ids = shared.identities.lock().unwrap();
-        for slot in ids.iter_mut() {
-            *slot = Some(client.isolated_client());
-        }
-    }
+    reset_identities(shared, &client);
     shared.tor.lock().unwrap().replace(client);
-    shared.log("arti Tor client ready (10 isolated relay identities).".to_string());
+    let n = shared.identities.lock().unwrap().len();
+    shared.log(format!("arti Tor client ready ({n} isolated relay identities)."));
+}
+
+/// (Re)builds the relay pool at the currently desired size with fresh
+/// isolated identities, so isolation and JD-limit changes apply on the next
+/// rotation without a restart.
+fn reset_identities(shared: &Arc<Shared>, handle: &ArtiHandle) {
+    let want = desired_relay_count(&shared.settings.lock().unwrap());
+    let mut ids = shared.identities.lock().unwrap();
+    ids.resize_with(want, || None);
+    for slot in ids.iter_mut() {
+        *slot = Some(handle.isolated_client());
+    }
 }
 
 /// Fresh circuits: new isolated identities and a new epoch.
 fn rotate_circuits(shared: &Arc<Shared>, reason: &str) {
     let client_opt = shared.tor.lock().unwrap();
     if let Some(handle) = client_opt.as_ref() {
-        let mut ids = shared.identities.lock().unwrap();
-        for slot in ids.iter_mut() {
-            *slot = Some(handle.isolated_client());
-        }
+        reset_identities(shared, handle);
+    } else {
+        // No Tor client yet: still resize the pool so bootstrap fills it.
+        let want = desired_relay_count(&shared.settings.lock().unwrap());
+        shared.identities.lock().unwrap().resize_with(want, || None);
     }
     drop(client_opt);
     // Drop cached per-host exits as well, or reconnects would keep the old ones.
@@ -752,14 +782,14 @@ fn java_hash(s: &str) -> i32 {
 }
 
 fn relay_usable(shared: &Arc<Shared>, idx: usize) -> bool {
-    if idx >= RELAY_COUNT {
+    if idx >= MAX_RELAYS {
         return false;
     }
     now_ms() >= shared.health[idx].banned_until_ms.load(Ordering::SeqCst)
 }
 
 fn record_fail(shared: &Arc<Shared>, idx: usize, reason: &str) {
-    if idx >= RELAY_COUNT {
+    if idx >= MAX_RELAYS {
         return;
     }
     let n = shared.health[idx].fails.fetch_add(1, Ordering::SeqCst) + 1;
@@ -771,8 +801,9 @@ fn record_fail(shared: &Arc<Shared>, idx: usize, reason: &str) {
 
 fn quarantine(shared: &Arc<Shared>, idx: usize, reason: &str) {
     let now = now_ms();
+    let pool = shared.identities.lock().unwrap().len();
     let mut usable = 0;
-    for i in 0..RELAY_COUNT {
+    for i in 0..pool {
         if now >= shared.health[i].banned_until_ms.load(Ordering::SeqCst) {
             usable += 1;
         }
@@ -906,9 +937,13 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         // different relays: if a fresh circuit fails, take the next one
         // instead of returning an error right away.
         let isolation = shared.settings.lock().unwrap().isolation;
+        // Snapshot of the relay pool: the pool can resize on rotation, so never
+        // index the live vector in this loop.
+        let parents: Vec<Option<ArtiHandle>> = shared.identities.lock().unwrap().clone();
+        let pool = parents.len().max(1);
         let epoch = shared.epoch.load(Ordering::SeqCst);
-        let start = (java_hash(&host.to_lowercase()) as i64 + epoch as i64).rem_euclid(RELAY_COUNT as i64) as usize;
-        let mut attempt_order: Vec<usize> = (0..RELAY_COUNT).map(|a| (start + a) % RELAY_COUNT).collect();
+        let start = (java_hash(&host.to_lowercase()) as i64 + epoch as i64).rem_euclid(pool as i64) as usize;
+        let mut attempt_order: Vec<usize> = (0..pool).map(|a| (start + a) % pool).collect();
         // Usable relays first, banned ones last (emergency fallback instead of a total outage).
         attempt_order.sort_by_key(|&idx| !relay_usable(&shared, idx));
         let mut last_err = String::new();
@@ -927,7 +962,7 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             let (client, from_cache) = match cached {
                 Some(c) => (c, true),
                 None => {
-                    let Some(parent) = shared.identities.lock().unwrap()[idx].clone() else {
+                    let Some(parent) = parents.get(idx).and_then(|x| x.clone()) else {
                         continue;
                     };
                     (parent.isolated_client(), false)
@@ -1184,7 +1219,8 @@ async fn run_socks(shared: Arc<Shared>) {
             return;
         }
     };
-    shared.log(format!("SOCKS multiplexer on {HOST}:{LISTEN_PORT} (10 logical arti relays)."));
+    let pool = shared.identities.lock().unwrap().len();
+    shared.log(format!("SOCKS multiplexer on {HOST}:{LISTEN_PORT} ({pool} logical arti relays)."));
     loop {
         match lis.accept().await {
             Ok((s, _)) => {
@@ -1436,9 +1472,12 @@ async fn monitor_loop(shared: Arc<Shared>) {
         let queue_n: i64 = shared.jd_queue.lock().unwrap()
             .split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         // Total throughput over one tick, then comparative slowness detection.
-        let mut deltas = [0u64; RELAY_COUNT];
+        // Synced over the full pre-allocated health vec so the previous values
+        // never go stale when the pool resizes; only active relays are judged.
+        let pool = shared.identities.lock().unwrap().len();
+        let mut deltas = vec![0u64; MAX_RELAYS];
         let mut total_delta: u64 = 0;
-        for i in 0..RELAY_COUNT {
+        for i in 0..MAX_RELAYS {
             let cur = shared.health[i].bytes.load(Ordering::SeqCst);
             let mut prev = shared.health[i].prev_health_bytes.lock().unwrap();
             let delta = cur.saturating_sub(*prev);
@@ -1453,7 +1492,7 @@ async fn monitor_loop(shared: Arc<Shared>) {
         // whole is slow and no single relay is to blame; a rebuild storm would make
         // everything even slower.
         if alive && queue_n > 0 && total_kib >= 10.0 {
-            for i in 0..RELAY_COUNT {
+            for i in 0..pool {
                 let kib = deltas[i] as f64 / 10240.0;
                 let hits = shared.health[i].hits.load(Ordering::SeqCst);
                 let banned = now_ms() < shared.health[i].banned_until_ms.load(Ordering::SeqCst);
@@ -1468,7 +1507,7 @@ async fn monitor_loop(shared: Arc<Shared>) {
                 }
             }
         } else {
-            for i in 0..RELAY_COUNT {
+            for i in 0..pool {
                 shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
             }
         }
@@ -1833,7 +1872,7 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (jd_status, jd_queue, jd_error, recon, watch, active, bootstrap, thr) = {
+        let (jd_status, jd_queue, jd_error, recon, watch, active, pool_n, bootstrap, thr) = {
             let s = self.shared.settings.lock().unwrap();
             let thr = if s.throttle_enabled {
                 format!("throttle {:.1} MB/s", s.throttle_max_kibs as f64 / 1024.0)
@@ -1847,12 +1886,13 @@ impl eframe::App for GuiApp {
                 self.shared.last_reconnect_info.lock().unwrap().clone(),
                 self.shared.speed_watch_info.lock().unwrap().clone(),
                 self.shared.active_conns.load(Ordering::SeqCst),
+                self.shared.identities.lock().unwrap().len(),
                 self.shared.bootstrap_info.lock().unwrap().clone(),
                 thr,
             )
         };
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
-            ui.label(format!("Listening on {HOST}:{LISTEN_PORT} | 10 arti identities | Tor only (embedded arti, no external binary)"));
+            ui.label(format!("Listening on {HOST}:{LISTEN_PORT} | {pool_n} arti identities | Tor only (embedded arti, no external binary)"));
             ui.label(format!("arti: {bootstrap}"));
             ui.label(format!("JD: {jd_status} | {jd_queue}"));
             ui.label(format!("JD error: {jd_error} | Reconnect: {recon}"));
@@ -1866,7 +1906,7 @@ impl eframe::App for GuiApp {
                 ui.label("Hits");
                 ui.label("Bytes");
                 ui.end_row();
-                for i in 0..RELAY_COUNT {
+                for i in 0..pool_n {
                     let banned = now_ms() < self.shared.health[i].banned_until_ms.load(Ordering::SeqCst);
                     ui.label(format!("Relay #{i}"));
                     ui.label(if banned { "QUARANTINED" } else { "OK" });
@@ -2137,6 +2177,32 @@ mod tests {
         let text = s.serialize();
         let back = parse_settings(&text);
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn relay_pool_scales_with_jd_concurrency() {
+        let mut s = Settings::default();
+        // Per-host mode: fixed floor regardless of JD limits.
+        s.isolation = IsolationMode::PerHost;
+        s.jd_max_downloads = 20;
+        s.jd_max_chunks = 20;
+        assert_eq!(desired_relay_count(&s), 10);
+        // Per-connection mode: at least downloads x chunks.
+        s.isolation = IsolationMode::PerConnection;
+        s.jd_max_downloads = 5;
+        s.jd_max_chunks = 3;
+        assert_eq!(desired_relay_count(&s), 15);
+        // Unmanaged limits count as one stream each, floored to 10.
+        s.jd_max_downloads = 0;
+        s.jd_max_chunks = 0;
+        assert_eq!(desired_relay_count(&s), 10);
+        s.jd_max_downloads = 1;
+        s.jd_max_chunks = 1;
+        assert_eq!(desired_relay_count(&s), 10);
+        // Capped at 20 x 20.
+        s.jd_max_downloads = 20;
+        s.jd_max_chunks = 20;
+        assert_eq!(desired_relay_count(&s), 400);
     }
 
     #[test]
