@@ -1876,7 +1876,7 @@ impl eframe::App for GuiApp {
                 }
             });
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Switch circuits").clicked() {
                     rotate_circuits(&self.shared, "manual (GUI)");
                 }
@@ -1906,7 +1906,7 @@ impl eframe::App for GuiApp {
             });
             ui.separator();
             let mut enabled = self.shared.settings.lock().unwrap().speed_watchdog_enabled;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut enabled, "Speed watchdog");
                 ui.label("Max MB/s:");
                 ui.text_edit_singleline(&mut self.mb_field);
@@ -1922,7 +1922,7 @@ impl eframe::App for GuiApp {
                 self.shared.settings.lock().unwrap().speed_watchdog_enabled = enabled;
                 self.shared.settings.lock().unwrap().save();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Keepalive:").on_hover_text(format!(
                     "Transport hygiene per connection, always on and not configurable: a stream \
                      that stays silent for {idle} s in both directions is closed as stale, and a \
@@ -1939,7 +1939,7 @@ impl eframe::App for GuiApp {
                     floor = STREAM_SLOW_FLOOR_BPS / 1024.0,
                 ));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut thr_on = self.shared.settings.lock().unwrap().throttle_enabled;
                 ui.checkbox(&mut thr_on, "Proxy throttle");
                 ui.label("Max MB/s:");
@@ -1965,7 +1965,7 @@ impl eframe::App for GuiApp {
                     self.shared.settings.lock().unwrap().save();
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Circuit per:").on_hover_text(
                     "Isolation scope for new Tor circuits. Per download (recommended): all \
                      connections to the same host share one exit, so chunked downloads keep a \
@@ -1981,7 +1981,7 @@ impl eframe::App for GuiApp {
                     self.shared.log(format!("Circuit isolation set: {} (applies to new connections).", mode.as_str()));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("JD max downloads:").on_hover_text(
                     "Maximum simultaneous downloads in JDownloader. The proxy writes this into \
                      JDownloader's settings and restarts JDownloader to apply it. Managed by the \
@@ -2014,7 +2014,7 @@ impl eframe::App for GuiApp {
                 }
             });
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Max retries (0 = unlimited):");
                 ui.text_edit_singleline(&mut self.max_field);
                 if ui.button("Apply").clicked() {
