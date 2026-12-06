@@ -10,7 +10,8 @@
 //! * Speed watchdog (configurable): sustained low throughput -> JD restart.
 //! * Markdown export of all JD links (downloadList / linkcollector).
 //! * Captcha helper: opens the newest local JD captcha URL in Tor Browser only.
-//! * GUI (egui): status, relay table, watchdog fields, buttons, debug log.
+//! * GUI (egui): status, relay table, watchdog/throttle/connection settings,
+//!   buttons, debug log.
 //! * Single-instance lock: a second instance exits immediately.
 //!
 //! Everything goes through Tor (arti). There is no direct fallback and no
@@ -125,17 +126,26 @@ fn now_ms() -> i64 {
 }
 
 // --------------------------------------------------------------- Settings
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Settings {
     max_auto_retries: i32,
     auto_open_captcha: bool,
     speed_watchdog_enabled: bool,
     speed_max_kibs: i64,
-    speed_max_conn: i64,
+    max_connections: i64,
     speed_min_pct: i64,
     speed_min_secs: i64,
     throttle_enabled: bool,
     throttle_max_kibs: i64,
+}
+
+/// Valid range for `max_connections`.
+const MAX_CONN_MIN: i64 = 1;
+const MAX_CONN_MAX: i64 = 500;
+const MAX_CONN_DEFAULT: i64 = 100;
+
+fn clamp_max_connections(v: i64) -> i64 {
+    v.clamp(MAX_CONN_MIN, MAX_CONN_MAX)
 }
 
 impl Default for Settings {
@@ -145,7 +155,7 @@ impl Default for Settings {
             auto_open_captcha: true,
             speed_watchdog_enabled: true,
             speed_max_kibs: 4096,
-            speed_max_conn: 100,
+            max_connections: MAX_CONN_DEFAULT,
             speed_min_pct: 5,
             speed_min_secs: 150,
             throttle_enabled: true,
@@ -154,48 +164,68 @@ impl Default for Settings {
     }
 }
 
+/// Parses settings from properties text. `maxConnections` wins over the legacy
+/// key `speedMaxConn` regardless of line order, so old files keep working.
+fn parse_settings(text: &str) -> Settings {
+    let mut s = Settings::default();
+    let mut new_key_seen = false;
+    for line in text.lines() {
+        let line = line.trim();
+        let mut kv = line.splitn(2, '=');
+        let (k, v) = (kv.next().unwrap_or(""), kv.next().unwrap_or("").trim());
+        let pi = |d: i64| v.parse::<i64>().unwrap_or(d);
+        match k {
+            "maxAutoRetries" => s.max_auto_retries = pi(100) as i32,
+            "autoOpenCaptcha" => s.auto_open_captcha = v != "false",
+            "speedWatchdogEnabled" => s.speed_watchdog_enabled = v != "false",
+            "speedMaxKibs" => s.speed_max_kibs = pi(4096).max(128),
+            "maxConnections" => {
+                s.max_connections = clamp_max_connections(pi(MAX_CONN_DEFAULT));
+                new_key_seen = true;
+            }
+            // Legacy key, kept as a fallback for settings files written by older versions.
+            "speedMaxConn" => {
+                if !new_key_seen {
+                    s.max_connections = clamp_max_connections(pi(MAX_CONN_DEFAULT));
+                }
+            }
+            "speedMinPct" => s.speed_min_pct = pi(5).clamp(1, 100),
+            "speedMinSecs" => s.speed_min_secs = pi(150).max(10),
+            "throttleEnabled" => s.throttle_enabled = v != "false",
+            "throttleMaxKibs" => s.throttle_max_kibs = pi(4096).max(16),
+            _ => {}
+        }
+    }
+    s
+}
+
 impl Settings {
     fn load() -> Self {
-        let mut s = Self::default();
         let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
-        for line in text.lines() {
-            let line = line.trim();
-            let mut kv = line.splitn(2, '=');
-            let (k, v) = (kv.next().unwrap_or(""), kv.next().unwrap_or("").trim());
-            let pi = |d: i64| v.parse::<i64>().unwrap_or(d);
-            match k {
-                "maxAutoRetries" => s.max_auto_retries = pi(100) as i32,
-                "autoOpenCaptcha" => s.auto_open_captcha = v != "false",
-                "speedWatchdogEnabled" => s.speed_watchdog_enabled = v != "false",
-                "speedMaxKibs" => s.speed_max_kibs = pi(4096).max(128),
-                "speedMaxConn" => s.speed_max_conn = pi(100).clamp(1, 500),
-                "speedMinPct" => s.speed_min_pct = pi(5).clamp(1, 100),
-                "speedMinSecs" => s.speed_min_secs = pi(150).max(10),
-                "throttleEnabled" => s.throttle_enabled = v != "false",
-                "throttleMaxKibs" => s.throttle_max_kibs = pi(4096).max(16),
-                _ => {}
-            }
-        }
-        s
+        parse_settings(&text)
     }
 
-    fn save(&self) {
-        let text = format!(
+    fn serialize(&self) -> String {
+        format!(
             "maxAutoRetries={}\nautoOpenCaptcha={}\n\
-             speedWatchdogEnabled={}\nspeedMaxKibs={}\nspeedMaxConn={}\n\
-             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n",
+             speedWatchdogEnabled={}\nspeedMaxKibs={}\n\
+             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n\
+             maxConnections={}\n",
             self.max_auto_retries,
             self.auto_open_captcha,
             self.speed_watchdog_enabled,
             self.speed_max_kibs,
-            self.speed_max_conn,
             self.speed_min_pct,
             self.speed_min_secs,
             self.throttle_enabled,
             self.throttle_max_kibs,
-        );
+            self.max_connections,
+        )
+    }
+
+    fn save(&self) {
         let _ = std::fs::create_dir_all(data_dir());
-        let _ = std::fs::write(settings_file(), text);
+        let _ = std::fs::write(settings_file(), self.serialize());
     }
 }
 
@@ -227,6 +257,16 @@ impl RelayHealth {
 struct ThrottleState {
     tokens: f64,
     last: std::time::Instant,
+}
+
+/// Decrements the open-stream counter when dropped, so every exit path of
+/// `handle_client` (including early SOCKS rejections) releases its slot.
+struct ConnGuard(Arc<Shared>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Shared {
@@ -680,7 +720,9 @@ async fn throttle_wait(shared: &Arc<Shared>, n: usize) {
 async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let conc = shared.active_conns.fetch_add(1, Ordering::SeqCst) + 1;
-    let max_conn = shared.settings.lock().unwrap().speed_max_conn.max(1) as usize;
+    // Held for the whole function: the counter is decremented on every exit path.
+    let _conn_guard = ConnGuard(shared.clone());
+    let max_conn = shared.settings.lock().unwrap().max_connections.max(1) as usize;
     let res: anyhow::Result<()> = async {
         down.set_nodelay(true)?;
         // 1) Greeting.
@@ -862,7 +904,6 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
     if let Err(e) = res {
         let _ = e;
     }
-    shared.active_conns.fetch_sub(1, Ordering::SeqCst);
 }
 
 async fn run_socks(shared: Arc<Shared>) {
@@ -1478,7 +1519,7 @@ impl GuiApp {
             let g = shared.settings.lock().unwrap();
             (
                 format!("{:.1}", g.speed_max_kibs as f64 / 1024.0),
-                g.speed_max_conn.to_string(),
+                g.max_connections.to_string(),
                 g.speed_min_pct.to_string(),
                 g.speed_min_secs.to_string(),
                 g.max_auto_retries.to_string(),
@@ -1498,36 +1539,46 @@ impl GuiApp {
 
     fn apply_watchdog(&mut self) {
         let mb: f64 = self.mb_field.replace(',', ".").parse::<f64>().unwrap_or(4.0).clamp(0.1, 1000.0);
-        let mc: i64 = self.conn_field.parse().unwrap_or(100).clamp(1, 500);
         let pct: i64 = self.pct_field.parse().unwrap_or(5).clamp(1, 100);
         let secs: i64 = self.secs_field.parse().unwrap_or(150).max(10);
         let mut s = self.shared.settings.lock().unwrap();
         s.speed_max_kibs = (mb * 1024.0) as i64;
-        s.speed_max_conn = mc;
         s.speed_min_pct = pct;
         s.speed_min_secs = secs;
         s.save();
         let kibs = s.speed_max_kibs;
         drop(s);
         self.mb_field = format!("{mb:.1}");
-        self.conn_field = mc.to_string();
         self.pct_field = pct.to_string();
         self.secs_field = secs.to_string();
         self.shared.speed_low_since_ms.store(0, Ordering::SeqCst);
         *self.shared.speed_watch_info.lock().unwrap() = "OK".to_string();
-        self.shared.log(format!("Speed watchdog set: max {kibs} KiB/s, max connections {mc}, min {pct}%, {secs}s."));
+        self.shared.log(format!("Speed watchdog set: reference {kibs} KiB/s, min {pct}%, {secs}s."));
+    }
+
+    fn apply_max_connections(&mut self) {
+        let mc = self
+            .conn_field
+            .parse::<i64>()
+            .unwrap_or(MAX_CONN_DEFAULT);
+        let mc = clamp_max_connections(mc);
+        self.shared.settings.lock().unwrap().max_connections = mc;
+        self.shared.settings.lock().unwrap().save();
+        self.conn_field = mc.to_string();
+        self.shared.log(format!("Max connections set: {mc} (applies immediately)."));
     }
 }
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (jd_status, jd_queue, jd_error, recon, watch, active, bootstrap, thr) = {
+        let (jd_status, jd_queue, jd_error, recon, watch, active, max_conn, bootstrap, thr) = {
             let s = self.shared.settings.lock().unwrap();
             let thr = if s.throttle_enabled {
                 format!("throttle {:.1} MB/s", s.throttle_max_kibs as f64 / 1024.0)
             } else {
                 "throttle off".to_string()
             };
+            let max_conn = s.max_connections.max(1);
             (
                 self.shared.jd_status.lock().unwrap().clone(),
                 self.shared.jd_queue.lock().unwrap().clone(),
@@ -1535,6 +1586,7 @@ impl eframe::App for GuiApp {
                 self.shared.last_reconnect_info.lock().unwrap().clone(),
                 self.shared.speed_watch_info.lock().unwrap().clone(),
                 self.shared.active_conns.load(Ordering::SeqCst),
+                max_conn,
                 self.shared.bootstrap_info.lock().unwrap().clone(),
                 thr,
             )
@@ -1544,7 +1596,7 @@ impl eframe::App for GuiApp {
             ui.label(format!("arti: {bootstrap}"));
             ui.label(format!("JD: {jd_status} | {jd_queue}"));
             ui.label(format!("JD error: {jd_error} | Reconnect: {recon}"));
-            ui.label(format!("Watchdog: {watch} | {thr} | {active} active connections"));
+            ui.label(format!("Watchdog: {watch} | {thr} | {active}/{max_conn} connections"));
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("Relay identities (logical, isolated arti clients)");
@@ -1598,8 +1650,6 @@ impl eframe::App for GuiApp {
                 ui.checkbox(&mut enabled, "Speed watchdog");
                 ui.label("Max MB/s:");
                 ui.text_edit_singleline(&mut self.mb_field);
-                ui.label("Max connections:");
-                ui.text_edit_singleline(&mut self.conn_field);
                 ui.label("Min %:");
                 ui.text_edit_singleline(&mut self.pct_field);
                 ui.label("Duration s:");
@@ -1612,6 +1662,18 @@ impl eframe::App for GuiApp {
                 self.shared.settings.lock().unwrap().speed_watchdog_enabled = enabled;
                 self.shared.settings.lock().unwrap().save();
             }
+            ui.horizontal(|ui| {
+                ui.label("Max connections:").on_hover_text(
+                    "Maximum number of concurrent proxy streams (1-500). When the limit is \
+                     exceeded, new SOCKS requests are answered with \"connection refused\" (0x05). \
+                     Applies immediately, no restart needed. Keep JDownloader's own limits \
+                     (simultaneous downloads and connections per download) at or below this value.",
+                );
+                ui.text_edit_singleline(&mut self.conn_field);
+                if ui.button("Apply").clicked() {
+                    self.apply_max_connections();
+                }
+            });
             ui.horizontal(|ui| {
                 let mut thr_on = self.shared.settings.lock().unwrap().throttle_enabled;
                 ui.checkbox(&mut thr_on, "Proxy throttle");
@@ -1738,6 +1800,56 @@ mod tests {
         assert_eq!(first_link_url(e2), None);
         let e3 = r#"{"name":"z","note":"see https://plain.example/dl?id=1, thanks"}"#;
         assert_eq!(first_link_url(e3).as_deref(), Some("https://plain.example/dl?id=1"));
+    }
+
+    #[test]
+    fn max_connections_defaults_to_100() {
+        let s = parse_settings("");
+        assert_eq!(s.max_connections, 100);
+    }
+
+    #[test]
+    fn max_connections_reads_new_key_and_clamps() {
+        assert_eq!(parse_settings("maxConnections=50\n").max_connections, 50);
+        assert_eq!(parse_settings("maxConnections=1\n").max_connections, 1);
+        assert_eq!(parse_settings("maxConnections=500\n").max_connections, 500);
+        // Out of range values are clamped into 1..=500.
+        assert_eq!(parse_settings("maxConnections=0\n").max_connections, 1);
+        assert_eq!(parse_settings("maxConnections=-20\n").max_connections, 1);
+        assert_eq!(parse_settings("maxConnections=9999\n").max_connections, 500);
+        // Unparseable values fall back to the default.
+        assert_eq!(parse_settings("maxConnections=lots\n").max_connections, 100);
+        assert_eq!(parse_settings("maxConnections=\n").max_connections, 100);
+    }
+
+    #[test]
+    fn max_connections_keeps_legacy_key_as_fallback() {
+        assert_eq!(parse_settings("speedMaxConn=42\n").max_connections, 42);
+        assert_eq!(parse_settings("speedMaxConn=0\n").max_connections, 1);
+        assert_eq!(parse_settings("speedMaxConn=9999\n").max_connections, 500);
+    }
+
+    #[test]
+    fn max_connections_new_key_wins_regardless_of_order() {
+        assert_eq!(
+            parse_settings("speedMaxConn=42\nmaxConnections=77\n").max_connections,
+            77
+        );
+        assert_eq!(
+            parse_settings("maxConnections=77\nspeedMaxConn=42\n").max_connections,
+            77
+        );
+    }
+
+    #[test]
+    fn max_connections_serializes_new_key_only() {
+        let mut s = Settings::default();
+        s.max_connections = 250;
+        let text = s.serialize();
+        assert!(text.contains("maxConnections=250\n"));
+        assert!(!text.contains("speedMaxConn"));
+        // Round trip: the written file parses back to the same value.
+        assert_eq!(parse_settings(&text).max_connections, 250);
     }
 
     #[test]

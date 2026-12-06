@@ -32,6 +32,12 @@ it works much better.
 cargo build --release
 ```
 
+On macOS, unset the conflicting toolchain variables first if they are set in your shell:
+
+```bash
+env -u DEVELOPER_DIR -u CC -u CXX cargo build --release
+```
+
 The binary is `target/release/jtorproxy` (`jtorproxy.exe` on Windows).
 
 ## Run
@@ -73,11 +79,15 @@ Back up your `cfg/` folder first if you care about your current JDownloader sett
 | `autoOpenCaptcha` | `true` | Open JDownloader captcha URLs in Tor Browser (macOS) |
 | `speedWatchdogEnabled` | `true` | Restart JDownloader after sustained low throughput |
 | `speedMaxKibs` | `4096` | Reference speed for the watchdog threshold (KiB/s) |
-| `speedMaxConn` | `100` | Soft cap on concurrent proxy connections |
 | `speedMinPct` | `5` | Threshold in percent of `speedMaxKibs` |
 | `speedMinSecs` | `150` | Seconds below the threshold before a restart |
 | `throttleEnabled` | `true` | Limit the total proxy throughput |
 | `throttleMaxKibs` | `4096` | Throttle limit (KiB/s) |
+| `maxConnections` | `100` | Maximum concurrent proxy streams (1-500); extra streams get a SOCKS "connection refused" reply. The legacy key `speedMaxConn` is still read as a fallback but no longer written. |
+
+Set JDownloader's own limits at or below `maxConnections`: the maximum simultaneous
+downloads and the connections per download multiply into proxy streams, so if JDownloader
+is allowed more streams than the proxy accepts, its extra connection attempts are refused.
 
 ## Security audit: does everything go through Tor?
 
