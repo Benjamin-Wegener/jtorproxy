@@ -10,9 +10,9 @@ it works much better.
 
 ## What it does
 
-- SOCKS5 listener on `127.0.0.1:9999`: every connection gets its own fresh Tor circuit
-  (a new isolated client per stream, spread over 10 relay identities), with a per-stream
-  keepalive that closes stale or persistently slow connections
+- SOCKS5 listener on `127.0.0.1:9999`: one Tor circuit per destination host by default
+  (configurable: one per connection), so chunked downloads keep a stable exit IP; a
+  per-stream keepalive closes stale or persistently slow connections
 - Reconnect endpoint `http://127.0.0.1:9998/reconnect` for JDownloader (LiveHeader): every call
   builds fresh circuits
 - Writes the JDownloader proxy and reconnect configuration, and starts JDownloader if needed
@@ -86,13 +86,23 @@ Back up your `cfg/` folder first if you care about your current JDownloader sett
 | `speedMinSecs` | `150` | Seconds below the threshold before a restart |
 | `throttleEnabled` | `true` | Limit the total proxy throughput |
 | `throttleMaxKibs` | `4096` | Throttle limit (KiB/s) |
+| `isolationMode` | `per-host` | Circuit isolation: `per-host` (one exit per destination host) or `per-connection` (own exit per stream) |
+| `jdMaxDownloads` | _(from JD)_ | Max simultaneous downloads in JDownloader (1-20); the proxy writes this into JDownloader's `maxsimultanedownloads` |
+| `jdMaxChunks` | _(from JD)_ | Connections (chunks) per download in JDownloader (1-20); the proxy writes this into JDownloader's `maxchunksperfile` |
 
-There is deliberately no connection limit: every SOCKS connection gets its own fresh
-Tor circuit, and each stream has a keepalive (stale streams with no data for 90 s and
-streams averaging below ~2 KiB/s after the first 60 s are closed; JDownloader re-opens
-connections on its own when it still needs them). Because parallel connections to the
-same host end up on different exits, prefer one connection per download in JDownloader
-if a host requires a stable IP across connections.
+There is deliberately no connection limit. Circuit isolation is configurable in the GUI
+(`Circuit per`) or via `isolationMode`: in `per-host` mode (default) all connections to
+the same host share one exit, so the chunks of a download keep a stable IP; in
+`per-connection` mode every stream gets its own exit. Each stream also has a keepalive
+(stale streams with no data for 90 s in both directions are closed; streams averaging
+below ~2 KiB/s after the first 60 s are closed; JDownloader re-opens connections on its
+own when it still needs them).
+
+The proxy manages JDownloader's download concurrency: on first run it adopts JD's
+current `maxsimultanedownloads` / `maxchunksperfile`, from then on the two GUI fields
+(`JD max downloads`, `JD chunks per download`) are the source of truth — the proxy
+writes them into JDownloader's settings and restarts JDownloader to apply them.
+Change them in the proxy GUI, not in JDownloader.
 
 ## Security audit: does everything go through Tor?
 
@@ -102,8 +112,10 @@ translated; the data path was not changed.
 
 ### Source code
 
-- **Data path:** every connection goes through `fresh.connect((host, port))` (arti), where
-  `fresh` is a newly isolated client per stream, so streams never share a circuit.
+- **Data path:** every connection goes through an isolated arti client: in `per-host`
+  mode (default) one cached client per destination host, in `per-connection` mode a
+  newly isolated client per stream. No new network code was added for this — only the
+  client selection and a host-keyed client cache changed.
   Host names are resolved by the Tor exit, so there are no local DNS lookups. The pump only
   copies bytes between the client and the Tor stream.
 - **Sockets:** there are no direct outbound sockets. The listeners (`:9999`, `:9998`) bind to

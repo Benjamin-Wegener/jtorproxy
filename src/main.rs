@@ -2,8 +2,9 @@
 //! embedded Rust Tor client (arti-client). No external `tor` binary is needed.
 //!
 //! * 10 logical relay identities behind a single SOCKS5 listener on 127.0.0.1:9999.
-//!   Every connection gets its own fresh circuit (a new isolated client per stream),
-//!   so streams never share a circuit. Relay selection is sticky per host hash + epoch.
+//!   Circuit isolation is configurable: per-host mode (default) pins one exit per
+//!   destination host, per-connection mode gives every stream its own fresh Tor
+//!   circuit. Relay selection stays sticky per host hash + epoch.
 //! * Reconnect endpoint http://127.0.0.1:9998/reconnect for JDownloader (LiveHeader):
 //!   every call builds fresh circuits.
 //! * JDownloader control: writes the reconnect/proxy configuration, starts/restarts JD.
@@ -25,6 +26,7 @@ use anyhow::Context;
 use arti_client::TorClient;
 use eframe::egui;
 use futures::StreamExt;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -139,6 +141,32 @@ fn now_ms() -> i64 {
 }
 
 // --------------------------------------------------------------- Settings
+/// Scope of Tor circuit isolation for new streams.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IsolationMode {
+    /// All connections to the same destination host share one exit
+    /// (one download = one exit in the normal single-host case).
+    PerHost,
+    /// Every stream gets its own fresh circuit and usually its own exit.
+    PerConnection,
+}
+
+impl IsolationMode {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "per-connection" | "perconnection" | "connection" => Self::PerConnection,
+            _ => Self::PerHost,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PerHost => "per-host",
+            Self::PerConnection => "per-connection",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Settings {
     max_auto_retries: i32,
@@ -149,7 +177,17 @@ struct Settings {
     speed_min_secs: i64,
     throttle_enabled: bool,
     throttle_max_kibs: i64,
+    isolation: IsolationMode,
+    /// Max simultaneous downloads, written into JDownloader's settings.
+    /// 0 = unmanaged (adopted from JDownloader on first run).
+    jd_max_downloads: i64,
+    /// Chunks (connections) per download, written into JDownloader's settings.
+    /// 0 = unmanaged (adopted from JDownloader on first run).
+    jd_max_chunks: i64,
 }
+
+/// JDownloader-side download limits managed by the proxy (1..20).
+const JD_LIMIT_MAX: i64 = 20;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -162,6 +200,9 @@ impl Default for Settings {
             speed_min_secs: 150,
             throttle_enabled: true,
             throttle_max_kibs: 4096,
+            isolation: IsolationMode::PerHost,
+            jd_max_downloads: 0,
+            jd_max_chunks: 0,
         }
     }
 }
@@ -184,23 +225,53 @@ fn parse_settings(text: &str) -> Settings {
             "speedMinSecs" => s.speed_min_secs = pi(150).max(10),
             "throttleEnabled" => s.throttle_enabled = v != "false",
             "throttleMaxKibs" => s.throttle_max_kibs = pi(4096).max(16),
+            "isolationMode" => s.isolation = IsolationMode::parse(v),
+            "jdMaxDownloads" => s.jd_max_downloads = pi(0).clamp(0, JD_LIMIT_MAX),
+            "jdMaxChunks" => s.jd_max_chunks = pi(0).clamp(0, JD_LIMIT_MAX),
             _ => {}
         }
     }
     s
 }
 
+/// Reads one numeric limit from JDownloader's GeneralSettings file.
+fn read_jd_limit(key: &str) -> Option<i64> {
+    let text = std::fs::read_to_string(cfg_dir().join("org.jdownloader.settings.GeneralSettings.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get(key)?.as_i64()
+}
+
 impl Settings {
     fn load() -> Self {
         let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
-        parse_settings(&text)
+        let mut s = parse_settings(&text);
+        // Adopt JDownloader's current limits once, so a fresh proxy follows
+        // JD instead of guessing values.
+        let mut adopted = false;
+        if s.jd_max_downloads == 0 {
+            if let Some(v) = read_jd_limit("maxsimultanedownloads") {
+                s.jd_max_downloads = v.clamp(1, JD_LIMIT_MAX);
+                adopted = true;
+            }
+        }
+        if s.jd_max_chunks == 0 {
+            if let Some(v) = read_jd_limit("maxchunksperfile") {
+                s.jd_max_chunks = v.clamp(1, JD_LIMIT_MAX);
+                adopted = true;
+            }
+        }
+        if adopted {
+            s.save();
+        }
+        s
     }
 
     fn serialize(&self) -> String {
         format!(
             "maxAutoRetries={}\nautoOpenCaptcha={}\n\
              speedWatchdogEnabled={}\nspeedMaxKibs={}\n\
-             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n",
+             speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n\
+             isolationMode={}\njdMaxDownloads={}\njdMaxChunks={}\n",
             self.max_auto_retries,
             self.auto_open_captcha,
             self.speed_watchdog_enabled,
@@ -209,6 +280,9 @@ impl Settings {
             self.speed_min_secs,
             self.throttle_enabled,
             self.throttle_max_kibs,
+            self.isolation.as_str(),
+            self.jd_max_downloads,
+            self.jd_max_chunks,
         )
     }
 
@@ -258,6 +332,9 @@ impl Drop for ConnGuard {
     }
 }
 
+/// Upper bound for cached per-host Tor clients (one exit per host).
+const MAX_HOST_CLIENTS: usize = 512;
+
 struct Shared {
     settings: Mutex<Settings>,
     log_lines: Mutex<Vec<String>>,
@@ -265,6 +342,9 @@ struct Shared {
     tor: Mutex<Option<ArtiHandle>>,
     /// Logical relay identities (arti isolated clients), index 0..10.
     identities: Mutex<Vec<Option<ArtiHandle>>>,
+    /// Cached per-host clients (per-host isolation): one exit per host.
+    /// Cleared whenever circuits rotate so reconnects take effect.
+    host_clients: Mutex<HashMap<String, ArtiHandle>>,
     epoch: AtomicU64,
     health: Vec<RelayHealth>,
     active_conns: AtomicUsize,
@@ -298,6 +378,7 @@ impl Shared {
             }),
             tor: Mutex::new(None),
             identities: Mutex::new((0..RELAY_COUNT).map(|_| None).collect()),
+            host_clients: Mutex::new(HashMap::new()),
             epoch: AtomicU64::new(0),
             health: (0..RELAY_COUNT).map(|_| RelayHealth::new()).collect(),
             active_conns: AtomicUsize::new(0),
@@ -435,6 +516,8 @@ fn rotate_circuits(shared: &Arc<Shared>, reason: &str) {
         }
     }
     drop(client_opt);
+    // Drop cached per-host exits as well, or reconnects would keep the old ones.
+    shared.host_clients.lock().unwrap().clear();
     shared.epoch.fetch_add(1, Ordering::SeqCst);
     shared
         .last_auto_reconnect_ms
@@ -513,7 +596,51 @@ fn configure_jdownloader(shared: &Arc<Shared>) {
             }
         }
     }
+    // Download limits managed by the proxy (see settings jdMaxDownloads /
+    // jdMaxChunks). JD applies them on its next start.
+    write_jd_limits(shared);
     shared.log("JD configuration written (reconnect + proxy :9999).".to_string());
+}
+
+/// Patches a GeneralSettings JSON document with the proxy-managed JD download
+/// limits (max simultaneous downloads, chunks per download) and download
+/// autostart. Other keys are preserved. Returns None for unreadable input.
+fn patch_general_settings(text: &str, dl: i64, ch: i64) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    v["maxsimultanedownloads"] = serde_json::Value::from(dl);
+    v["maxchunksperfile"] = serde_json::Value::from(ch);
+    if v.get("autostartdownloadoption").and_then(|x| x.as_str()) != Some("ALWAYS") {
+        v["autostartdownloadoption"] = serde_json::Value::String("ALWAYS".to_string());
+    }
+    serde_json::to_string_pretty(&v).ok()
+}
+
+/// Writes the proxy-managed JD download limits (max simultaneous downloads,
+/// chunks per download). An existing file is only patched, never replaced;
+/// a missing file is created minimally (JD fills in its own defaults for the
+/// rest on first launch). Unreadable files are left untouched. Does nothing
+/// while the limits are unmanaged (both zero).
+fn write_jd_limits(shared: &Arc<Shared>) {
+    let (dl, ch) = {
+        let s = shared.settings.lock().unwrap();
+        (s.jd_max_downloads, s.jd_max_chunks)
+    };
+    if dl <= 0 || ch <= 0 {
+        return;
+    }
+    let path = cfg_dir().join("org.jdownloader.settings.GeneralSettings.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => String::from("{}"),
+    };
+    if let Some(out) = patch_general_settings(&text, dl, ch) {
+        if std::fs::write(&path, out).is_ok() {
+            shared.log(format!("JD download limits set: {dl} simultaneous downloads, {ch} chunks per file."));
+        }
+    }
 }
 
 fn ensure_jdownloader_running(shared: &Arc<Shared>) {
@@ -710,7 +837,7 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Counted while the stream is open (shown in the GUI status line); the
     // guard decrements the counter again on every exit path. There is no
-    // connection limit: every connection gets its own Tor circuit instead.
+    // connection limit.
     let _conc = shared.active_conns.fetch_add(1, Ordering::SeqCst) + 1;
     let _conn_guard = ConnGuard(shared.clone());
     let res: anyhow::Result<()> = async {
@@ -772,45 +899,80 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             waited += 1;
         }
-        // Every connection gets its own fresh circuit: each attempt derives a new
-        // isolated client from the selected relay identity, so streams never share
-        // a circuit. Up to 3 attempts on different relays: if a fresh circuit
-        // fails, take the next one instead of returning an error right away.
+        // Circuit isolation per stream: per-host mode reuses one cached exit per
+        // destination host (one download = one exit in the normal single-host
+        // case); per-connection mode derives a fresh isolated client per
+        // attempt, so streams never share a circuit. Up to 3 attempts on
+        // different relays: if a fresh circuit fails, take the next one
+        // instead of returning an error right away.
+        let isolation = shared.settings.lock().unwrap().isolation;
         let epoch = shared.epoch.load(Ordering::SeqCst);
         let start = (java_hash(&host.to_lowercase()) as i64 + epoch as i64).rem_euclid(RELAY_COUNT as i64) as usize;
         let mut attempt_order: Vec<usize> = (0..RELAY_COUNT).map(|a| (start + a) % RELAY_COUNT).collect();
         // Usable relays first, banned ones last (emergency fallback instead of a total outage).
         attempt_order.sort_by_key(|&idx| !relay_usable(&shared, idx));
         let mut last_err = String::new();
-        let mut connected: Option<(usize, ArtiHandle, arti_client::DataStream)> = None;
+        let mut connected: Option<(usize, ArtiHandle, arti_client::DataStream, bool)> = None;
         let mut tried = 0;
         for idx in attempt_order {
             if tried >= 3 {
                 break;
             }
-            let Some(parent) = shared.identities.lock().unwrap()[idx].clone() else {
-                continue;
+            let key = host.to_lowercase();
+            let cached = if isolation == IsolationMode::PerHost {
+                shared.host_clients.lock().unwrap().get(&key).cloned()
+            } else {
+                None
+            };
+            let (client, from_cache) = match cached {
+                Some(c) => (c, true),
+                None => {
+                    let Some(parent) = shared.identities.lock().unwrap()[idx].clone() else {
+                        continue;
+                    };
+                    (parent.isolated_client(), false)
+                }
             };
             tried += 1;
-            shared.health[idx].hits.fetch_add(1, Ordering::SeqCst);
-            let fresh = parent.isolated_client();
-            match tokio::time::timeout(Duration::from_secs(45), fresh.connect((host.as_str(), port))).await {
+            if !from_cache {
+                shared.health[idx].hits.fetch_add(1, Ordering::SeqCst);
+            }
+            match tokio::time::timeout(Duration::from_secs(45), client.connect((host.as_str(), port))).await {
                 Ok(Ok(s)) => {
-                    shared.health[idx].fails.store(0, Ordering::SeqCst);
-                    connected = Some((idx, fresh, s));
+                    if !from_cache {
+                        shared.health[idx].fails.store(0, Ordering::SeqCst);
+                    }
+                    if isolation == IsolationMode::PerHost && !from_cache {
+                        let mut map = shared.host_clients.lock().unwrap();
+                        if map.len() >= MAX_HOST_CLIENTS {
+                            map.clear();
+                        }
+                        map.insert(key, client.clone());
+                    }
+                    connected = Some((idx, client, s, from_cache));
                     break;
                 }
                 Ok(Err(e)) => {
                     last_err = format!("{e:#}");
-                    record_fail(&shared, idx, &format!("arti connect: {last_err}"));
+                    if from_cache {
+                        shared.host_clients.lock().unwrap().remove(&key);
+                        shared.log(format!("Host exit for {host} failed ({last_err}) -> resolving a new exit."));
+                    } else {
+                        record_fail(&shared, idx, &format!("arti connect: {last_err}"));
+                    }
                 }
                 Err(_) => {
                     last_err = "connect timeout 45s".to_string();
-                    record_fail(&shared, idx, "arti connect timeout 45s");
+                    if from_cache {
+                        shared.host_clients.lock().unwrap().remove(&key);
+                        shared.log(format!("Host exit for {host} timed out -> resolving a new exit."));
+                    } else {
+                        record_fail(&shared, idx, "arti connect timeout 45s");
+                    }
                 }
             }
         }
-        let (idx, _identity, up) = match connected {
+        let (idx, _identity, up, via_cache) = match connected {
             Some(c) => c,
             None => {
                 shared.log(format!("All relay attempts for {host}:{port} failed ({last_err}) -> SOCKS error."));
@@ -819,7 +981,13 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             }
         };
         down.write_all(&[0x05, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        shared.log(format!("Relay #{idx} -> {host}:{port} connected (attempt {tried}/3)."));
+        if via_cache {
+            shared.log(format!("{host}:{port} connected via cached host exit."));
+        } else if isolation == IsolationMode::PerHost {
+            shared.log(format!("Relay #{idx} -> {host}:{port} connected (attempt {tried}/3, exit now pinned to host)."));
+        } else {
+            shared.log(format!("Relay #{idx} -> {host}:{port} connected (attempt {tried}/3)."));
+        }
         // Counted pumping in both directions (real-time bytes for health/watchdog
         // monitoring; copy_bidirectional only reports at the end of the stream).
         let counter = &shared.health[idx].bytes;
@@ -1612,18 +1780,23 @@ struct GuiApp {
     secs_field: String,
     max_field: String,
     throttle_field: String,
+    max_dl_field: String,
+    max_chunks_field: String,
 }
 
 impl GuiApp {
     fn new(shared: Arc<Shared>) -> Self {
-        let (mb, pct, secs, max, thr) = {
+        let (mb, pct, secs, max, thr, dl, ch) = {
             let g = shared.settings.lock().unwrap();
+            let show = |v: i64| if v > 0 { v.to_string() } else { String::new() };
             (
                 format!("{:.1}", g.speed_max_kibs as f64 / 1024.0),
                 g.speed_min_pct.to_string(),
                 g.speed_min_secs.to_string(),
                 g.max_auto_retries.to_string(),
                 format!("{:.1}", g.throttle_max_kibs as f64 / 1024.0),
+                show(g.jd_max_downloads),
+                show(g.jd_max_chunks),
             )
         };
         Self {
@@ -1633,6 +1806,8 @@ impl GuiApp {
             secs_field: secs,
             max_field: max,
             throttle_field: thr,
+            max_dl_field: dl,
+            max_chunks_field: ch,
         }
     }
 
@@ -1790,6 +1965,54 @@ impl eframe::App for GuiApp {
                     self.shared.settings.lock().unwrap().save();
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Circuit per:").on_hover_text(
+                    "Isolation scope for new Tor circuits. Per download (recommended): all \
+                     connections to the same host share one exit, so chunked downloads keep a \
+                     stable IP. Per connection: every stream gets its own exit (more IPs, more \
+                     circuit builds). Applies immediately to new connections.",
+                );
+                let mut mode = self.shared.settings.lock().unwrap().isolation;
+                ui.radio_value(&mut mode, IsolationMode::PerHost, "download (one exit per host)");
+                ui.radio_value(&mut mode, IsolationMode::PerConnection, "connection (own exit each)");
+                if mode != self.shared.settings.lock().unwrap().isolation {
+                    self.shared.settings.lock().unwrap().isolation = mode;
+                    self.shared.settings.lock().unwrap().save();
+                    self.shared.log(format!("Circuit isolation set: {} (applies to new connections).", mode.as_str()));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("JD max downloads:").on_hover_text(
+                    "Maximum simultaneous downloads in JDownloader. The proxy writes this into \
+                     JDownloader's settings and restarts JDownloader to apply it. Managed by the \
+                     proxy from then on: change it here, not in JDownloader.",
+                );
+                ui.text_edit_singleline(&mut self.max_dl_field);
+                ui.label("JD chunks per download:").on_hover_text(
+                    "Connections (chunks) per download in JDownloader. In per-download mode all \
+                     chunks of a download share one exit. Applies via JDownloader restart.",
+                );
+                ui.text_edit_singleline(&mut self.max_chunks_field);
+                if ui.button("Apply download limits").clicked() {
+                    let dl = self.max_dl_field.parse::<i64>().unwrap_or(0).clamp(0, JD_LIMIT_MAX);
+                    let ch = self.max_chunks_field.parse::<i64>().unwrap_or(0).clamp(0, JD_LIMIT_MAX);
+                    if dl < 1 || ch < 1 {
+                        self.shared.log("Download limits need values 1-20 in both fields.".to_string());
+                    } else {
+                        {
+                            let mut s = self.shared.settings.lock().unwrap();
+                            s.jd_max_downloads = dl;
+                            s.jd_max_chunks = ch;
+                            s.save();
+                        }
+                        self.max_dl_field = dl.to_string();
+                        self.max_chunks_field = ch.to_string();
+                        self.shared.log(format!("JD download limits set: {dl} downloads, {ch} chunks per file - restarting JD."));
+                        let s2 = self.shared.clone();
+                        std::thread::spawn(move || restart_jdownloader(&s2, "download limits changed (GUI)"));
+                    }
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Max retries (0 = unlimited):");
@@ -1908,9 +2131,58 @@ mod tests {
         let mut s = Settings::default();
         s.throttle_max_kibs = 2048;
         s.speed_min_pct = 7;
+        s.isolation = IsolationMode::PerConnection;
+        s.jd_max_downloads = 5;
+        s.jd_max_chunks = 3;
         let text = s.serialize();
         let back = parse_settings(&text);
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn isolation_mode_defaults_to_per_host() {
+        assert_eq!(parse_settings("").isolation, IsolationMode::PerHost);
+        assert_eq!(parse_settings("isolationMode=bogus\n").isolation, IsolationMode::PerHost);
+        assert_eq!(parse_settings("isolationMode=per-host\n").isolation, IsolationMode::PerHost);
+        assert_eq!(parse_settings("isolationMode=per-connection\n").isolation, IsolationMode::PerConnection);
+        assert_eq!(parse_settings("isolationMode=connection\n").isolation, IsolationMode::PerConnection);
+        assert_eq!(IsolationMode::PerHost.as_str(), "per-host");
+        assert_eq!(IsolationMode::PerConnection.as_str(), "per-connection");
+    }
+
+    #[test]
+    fn patch_general_settings_sets_limits_and_keeps_other_keys() {
+        let before = r#"{"maxsimultanedownloads":5,"maxchunksperfile":3,"downloadspeedlimit":4096,"nested":{"a":1}}"#;
+        let out = patch_general_settings(before, 7, 4).expect("patch works");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(v["maxsimultanedownloads"], 7);
+        assert_eq!(v["maxchunksperfile"], 4);
+        assert_eq!(v["downloadspeedlimit"], 4096);
+        assert_eq!(v["nested"]["a"], 1);
+        // Missing keys are added, autostart is enforced.
+        let out2 = patch_general_settings("{}", 2, 1).expect("patch works");
+        let v2: serde_json::Value = serde_json::from_str(&out2).expect("valid JSON");
+        assert_eq!(v2["maxsimultanedownloads"], 2);
+        assert_eq!(v2["maxchunksperfile"], 1);
+        assert_eq!(v2["autostartdownloadoption"], "ALWAYS");
+        // Unreadable input is left untouched (None = do not write).
+        assert_eq!(patch_general_settings("not json", 2, 1), None);
+        assert_eq!(patch_general_settings("[1,2]", 2, 1), None);
+    }
+
+    #[test]
+    fn jd_limits_clamp_and_stay_unmanaged_on_garbage() {
+        // 0 means unmanaged (adopted from JDownloader on first run).
+        assert_eq!(parse_settings("").jd_max_downloads, 0);
+        assert_eq!(parse_settings("").jd_max_chunks, 0);
+        assert_eq!(parse_settings("jdMaxDownloads=5\n").jd_max_downloads, 5);
+        assert_eq!(parse_settings("jdMaxChunks=3\n").jd_max_chunks, 3);
+        // Out of range values are clamped into 0..=20.
+        assert_eq!(parse_settings("jdMaxDownloads=99\n").jd_max_downloads, 20);
+        assert_eq!(parse_settings("jdMaxChunks=-4\n").jd_max_chunks, 0);
+        // Unparseable values stay unmanaged instead of guessing.
+        assert_eq!(parse_settings("jdMaxDownloads=lots\n").jd_max_downloads, 0);
+        assert_eq!(parse_settings("jdMaxChunks=\n").jd_max_chunks, 0);
     }
 
     #[test]
