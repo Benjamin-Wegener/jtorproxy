@@ -2,7 +2,7 @@
 name = "jtorproxy"
 version = "3.0.0"
 edition = "2021"
-description = "JTorProxy in Rust: 10 native SOCKS5-Relays via arti-client (natives Rust-Tor, kein externes tor-Binary), Reconnect-Endpoint, JD-Steuerung, Speed-Watchdog, Markdown-Export, GUI, Single-Instance-Lock. API-Muster nach ArtiHop (arti-client 0.48)."
+description = "Local SOCKS5 proxy that routes JDownloader through Tor using an embedded Rust Tor client (arti)."
 
 [dependencies]
 arti-client = "=0.48.0"

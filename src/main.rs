@@ -1,20 +1,24 @@
-//! JTorProxy v3 – Rust-Rewrite mit nativem Rust-Tor (arti-client, kein externes tor-Binary).
+//! jtorproxy: a local SOCKS5 proxy that routes JDownloader through Tor, using an
+//! embedded Rust Tor client (arti-client). No external `tor` binary is needed.
 //!
-//! Was diese App leistet (Paritaet zum Java-Vorgaenger):
-//! * 10 logische SOCKS5-Relays auf 127.0.0.1:9151–9160, gemultiplext auf :9999.
-//!   Jedes Relay nutzt isolierte arti-Identitaeten (eigene Circuits); Sticky-Routing
-//!   per Host-Hash + Epoche (Epoche steigt bei jedem Reconnect -> neue Exit-IP).
-//! * Reconnect-Endpoint http://127.0.0.1:9998/reconnect fuer JDownloader (LiveHeader).
-//! * JD-Steuerung: ReconnectConfig/LiveHeader/Proxy-Config schreiben, JD starten/neu starten.
-//! * Health: Fail-/Slow-Erkennung pro Relay mit Quarantaene + frischem Circuit.
-//! * Speed-Watchdog (einstellbar): Dauer-Unterschreitung -> JD-Neustart.
-//! * Markdown-Export aller JD-Links (downloadList/linkcollector, alle URL-Felder).
-//! * Captcha-Weiterleitung: neueste JD-Captcha-URL oeffnen – nur im Tor Browser.
-//! * GUI (egui): Status, Tabelle, Watchdog-Felder, Buttons, Debug-Log.
-//! * Single-Instance-Lock: zweite Instanz bricht sofort ab.
+//! * 10 logical relay identities (isolated arti clients, separate circuits) behind a
+//!   single SOCKS5 listener on 127.0.0.1:9999. Routing is sticky per host hash + epoch.
+//! * Reconnect endpoint http://127.0.0.1:9998/reconnect for JDownloader (LiveHeader):
+//!   every call builds fresh circuits.
+//! * JDownloader control: writes the reconnect/proxy configuration, starts/restarts JD.
+//! * Health: per-relay failure and slowness detection with quarantine.
+//! * Speed watchdog (configurable): sustained low throughput -> JD restart.
+//! * Markdown export of all JD links (downloadList / linkcollector).
+//! * Captcha helper: opens the newest local JD captcha URL in Tor Browser only.
+//! * GUI (egui): status, relay table, watchdog fields, buttons, debug log.
+//! * Single-instance lock: a second instance exits immediately.
 //!
-//! Alles laeuft ausschliesslich ueber Tor (arti). Kein DIRECT-Fallback, kein
-//! Standardbrowser-Fallback, keine externen Skripte.
+//! Everything goes through Tor (arti). There is no direct fallback and no
+//! default-browser fallback.
+//!
+//! Where is JDownloader? The program looks for `JDownloader.jar` in this order:
+//! `--jd-dir <path>`, the `JDOWNLOADER_DIR` environment variable, the current
+//! directory, the directory of the executable and its parent directories.
 
 use anyhow::Context;
 use arti_client::TorClient;
@@ -24,37 +28,94 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tor_rtcompat::PreferredRuntime;
 
-/// Ein Tor-Client-Handle (ArtiHop-Muster): Klone sind billig, `isolated_client()`
-/// liefert eine frische Identitaet (neue Circuits ab jetzt), offene Streams bleiben.
+/// A Tor client handle: clones are cheap, `isolated_client()` returns a fresh
+/// identity (new circuits from now on); already open streams stay untouched.
 type ArtiHandle = Arc<TorClient<PreferredRuntime>>;
 
-// --------------------------------------------------------------- Konstanten
+// --------------------------------------------------------------- Constants
 const HOST: &str = "127.0.0.1";
 const LISTEN_PORT: u16 = 9999;
 const RECONNECT_PORT: u16 = 9998;
 const RELAY_COUNT: usize = 10;
-const RELAY_BASE_PORT: u16 = 9151;
 const RELAY_MAX_FAILS: u64 = 5;
-const RELAY_SLOW_TICKS: u64 = 36; // 36 x 5s = 180s kaum Durchsatz trotz Queue
+const RELAY_SLOW_TICKS: u64 = 36; // 36 x 5 s = 180 s of almost no throughput despite a queue
 const RELAY_BAN_MS: u64 = 5 * 60 * 1000;
 const RELAY_SLOW_KIBS: f64 = 2.0;
 
+// --------------------------------------------------------------- Paths
+static JD_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn has_jd_jar(dir: &Path) -> bool {
+    dir.join("JDownloader.jar").is_file()
+}
+
+/// Finds the JDownloader directory (see the module documentation for the order).
+fn find_jd_dir() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--jd-dir") {
+        if let Some(p) = args.get(i + 1) {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Ok(p) = std::env::var("JDOWNLOADER_DIR") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let mut starts: Vec<PathBuf> = vec![];
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            starts.push(dir.to_path_buf());
+        }
+    }
+    for start in starts {
+        for dir in start.ancestors().take(5) {
+            if has_jd_jar(dir) {
+                return Some(dir.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 fn jd_dir() -> PathBuf {
-    PathBuf::from("/Users/user/Desktop/JDownloader")
+    JD_DIR
+        .get_or_init(|| {
+            find_jd_dir()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+        .clone()
 }
 fn cfg_dir() -> PathBuf {
     jd_dir().join("cfg")
 }
+/// Our own files (settings, log) live in `<JDownloader>/jtorproxy/`.
+fn data_dir() -> PathBuf {
+    jd_dir().join("jtorproxy")
+}
 fn settings_file() -> PathBuf {
-    jd_dir().join("JTorProxy").join("JTorProxy.properties")
+    data_dir().join("jtorproxy.properties")
+}
+fn log_file() -> PathBuf {
+    data_dir().join("jtorproxy.log")
 }
 fn lock_file() -> PathBuf {
-    std::env::temp_dir().join("JTorProxy.lock")
+    std::env::temp_dir().join("jtorproxy.lock")
+}
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
 }
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -68,7 +129,6 @@ fn now_ms() -> i64 {
 struct Settings {
     max_auto_retries: i32,
     auto_open_captcha: bool,
-    auto_restart_jd_on_limit: bool,
     speed_watchdog_enabled: bool,
     speed_max_kibs: i64,
     speed_max_conn: i64,
@@ -83,7 +143,6 @@ impl Default for Settings {
         Self {
             max_auto_retries: 100,
             auto_open_captcha: true,
-            auto_restart_jd_on_limit: true,
             speed_watchdog_enabled: true,
             speed_max_kibs: 4096,
             speed_max_conn: 100,
@@ -107,7 +166,6 @@ impl Settings {
             match k {
                 "maxAutoRetries" => s.max_auto_retries = pi(100) as i32,
                 "autoOpenCaptcha" => s.auto_open_captcha = v != "false",
-                "autoRestartJDOnLimit" => s.auto_restart_jd_on_limit = v != "false",
                 "speedWatchdogEnabled" => s.speed_watchdog_enabled = v != "false",
                 "speedMaxKibs" => s.speed_max_kibs = pi(4096).max(128),
                 "speedMaxConn" => s.speed_max_conn = pi(100).clamp(1, 500),
@@ -123,12 +181,11 @@ impl Settings {
 
     fn save(&self) {
         let text = format!(
-            "maxAutoRetries={}\nautoOpenCaptcha={}\nautoRestartJDOnLimit={}\n\
+            "maxAutoRetries={}\nautoOpenCaptcha={}\n\
              speedWatchdogEnabled={}\nspeedMaxKibs={}\nspeedMaxConn={}\n\
              speedMinPct={}\nspeedMinSecs={}\nthrottleEnabled={}\nthrottleMaxKibs={}\n",
             self.max_auto_retries,
             self.auto_open_captcha,
-            self.auto_restart_jd_on_limit,
             self.speed_watchdog_enabled,
             self.speed_max_kibs,
             self.speed_max_conn,
@@ -137,11 +194,12 @@ impl Settings {
             self.throttle_enabled,
             self.throttle_max_kibs,
         );
+        let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::write(settings_file(), text);
     }
 }
 
-// --------------------------------------------------------------- Shared State
+// --------------------------------------------------------------- Shared state
 struct RelayHealth {
     fails: AtomicU64,
     slow_ticks: AtomicU64,
@@ -164,8 +222,8 @@ impl RelayHealth {
     }
 }
 
-/// Token-Bucket-Drossel (global über alle Streams): begrenzt den Gesamtdurchsatz
-/// des Proxys auf `throttle_max_kibs` KiB/s, wenn `throttle_enabled`.
+/// Token-bucket throttle (global across all streams): limits the total proxy
+/// throughput to `throttle_max_kibs` KiB/s when `throttle_enabled`.
 struct ThrottleState {
     tokens: f64,
     last: std::time::Instant,
@@ -176,7 +234,7 @@ struct Shared {
     log_lines: Mutex<Vec<String>>,
     throttle: Mutex<ThrottleState>,
     tor: Mutex<Option<ArtiHandle>>,
-    /// Logische Relay-Identitaeten (arti isolated clients), Index 0..10.
+    /// Logical relay identities (arti isolated clients), index 0..10.
     identities: Mutex<Vec<Option<ArtiHandle>>>,
     epoch: AtomicU64,
     health: Vec<RelayHealth>,
@@ -224,8 +282,8 @@ impl Shared {
             stall_ticks: Mutex::new(0),
             speed_low_since_ms: AtomicI64::new(0),
             speed_watch_info: Mutex::new("OK".to_string()),
-            bootstrap_info: Mutex::new("Bootstrap: startet...".to_string()),
-            jd_status: Mutex::new("starte...".to_string()),
+            bootstrap_info: Mutex::new("Bootstrap: starting...".to_string()),
+            jd_status: Mutex::new("starting...".to_string()),
             jd_queue: Mutex::new("Queue: ?".to_string()),
             jd_error: Mutex::new("-".to_string()),
             last_reconnect_info: Mutex::new("-".to_string()),
@@ -237,10 +295,11 @@ impl Shared {
     fn log(&self, msg: String) {
         println!("[jtorproxy] {msg}");
         let line = format!("[{}] {msg}\n", now_ms());
+        let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/Users/user/Desktop/JDownloader/wt-task-rewrite-jtorproxy-rust-2/jtorproxy-rust.log")
+            .open(log_file())
             .and_then(|mut f| {
                 use std::io::Write as _;
                 f.write_all(line.as_bytes())
@@ -253,9 +312,9 @@ impl Shared {
     }
 }
 
-// --------------------------------------------------------------- Single-Instance-Lock
-/// Nur eine Instanz gleichzeitig: zweite Instanz bricht sofort (Code 2) ab,
-/// ohne die laufende zu stoeren. Sperre liegt im System-Temp (kein git-Dreck).
+// --------------------------------------------------------------- Single-instance lock
+/// Only one instance at a time: a second instance exits immediately (code 2)
+/// without disturbing the running one. The lock lives in the system temp dir.
 fn acquire_single_instance_lock() {
     use fs2::FileExt;
     let f = std::fs::OpenOptions::new()
@@ -263,36 +322,36 @@ fn acquire_single_instance_lock() {
         .write(true)
         .create(true)
         .open(lock_file())
-        .expect("Lock-Datei anlegbar");
+        .expect("lock file could not be created");
     match f.try_lock_exclusive() {
         Ok(()) => {}
         Err(_) => {
             eprintln!(
-                "JTorProxy laeuft bereits (Lock {} gehalten) -> zweite Instanz beendet sich.",
+                "jtorproxy is already running (lock {} is held) -> exiting.",
                 lock_file().display()
             );
             std::process::exit(2);
         }
     }
-    // Prozess-Lebensdauer: Datei nie schliessen (OS-Lock endet mit dem Prozess).
+    // Keep the file open for the whole process lifetime (the OS lock ends with the process).
     std::mem::forget(f);
 }
 
 // --------------------------------------------------------------- Tor bootstrap
 async fn bootstrap_tor(shared: &Arc<Shared>) {
-    shared.log("Bootstrapping arti Tor-Client...".to_string());
+    shared.log("Bootstrapping arti Tor client...".to_string());
     let client: ArtiHandle = match TorClient::builder()
         .create_unbootstrapped()
-        .context("Tor-Client erzeugen")
+        .context("create Tor client")
     {
         Ok(c) => c,
         Err(e) => {
-            shared.log(format!("arti Client erzeugen fehlgeschlagen: {e:#}"));
+            shared.log(format!("Creating the arti client failed: {e:#}"));
             return;
         }
     };
-    // Fortschritt sichtbar loggen statt still zu warten (ArtiHop-Muster):
-    // Prozentstand kommt ins Shared (GUI-Status) und alle 10 % + bei Blockaden ins Log.
+    // Log progress instead of waiting silently: the percentage goes to the shared
+    // state (GUI status) and every 10 % plus on blockages into the log.
     *shared.bootstrap_info.lock().unwrap() = "Bootstrap: 0%".to_string();
     let progress = tokio::spawn({
         let s = shared.clone();
@@ -306,12 +365,12 @@ async fn bootstrap_tor(shared: &Arc<Shared>) {
                 *s.bootstrap_info.lock().unwrap() = format!("Bootstrap {pct}%: {st}");
                 if pct / 10 != last_logged / 10 {
                     last_logged = pct;
-                    s.log(format!("arti Bootstrap {pct}%: {st}"));
+                    s.log(format!("arti bootstrap {pct}%: {st}"));
                 }
                 let blockage = st.blocked().map(|b| b.to_string());
                 if blockage.is_some() && blockage != last_blockage {
                     s.log(format!(
-                        "arti Bootstrap blockiert: {}",
+                        "arti bootstrap blocked: {}",
                         blockage.clone().unwrap_or_default()
                     ));
                 }
@@ -321,12 +380,12 @@ async fn bootstrap_tor(shared: &Arc<Shared>) {
     });
     if let Err(e) = client.bootstrap().await {
         progress.abort();
-        *shared.bootstrap_info.lock().unwrap() = format!("Bootstrap FEHLGESCHLAGEN: {e:#}");
-        shared.log(format!("arti Bootstrap fehlgeschlagen: {e:#} – Proxy bleibt offline bis Neustart."));
+        *shared.bootstrap_info.lock().unwrap() = format!("Bootstrap FAILED: {e:#}");
+        shared.log(format!("arti bootstrap failed: {e:#} - proxy stays offline until restart."));
         return;
     }
     progress.abort();
-    *shared.bootstrap_info.lock().unwrap() = "Bootstrap 100%: bereit".to_string();
+    *shared.bootstrap_info.lock().unwrap() = "Bootstrap 100%: ready".to_string();
     {
         let mut ids = shared.identities.lock().unwrap();
         for slot in ids.iter_mut() {
@@ -334,10 +393,10 @@ async fn bootstrap_tor(shared: &Arc<Shared>) {
         }
     }
     shared.tor.lock().unwrap().replace(client);
-    shared.log("arti Tor-Client bereit (10 isolierte Relay-Identitaeten).".to_string());
+    shared.log("arti Tor client ready (10 isolated relay identities).".to_string());
 }
 
-/// Frischer Circuit: neue isolierte Identitaeten + Epoche weiterdrehen.
+/// Fresh circuits: new isolated identities and a new epoch.
 fn rotate_circuits(shared: &Arc<Shared>, reason: &str) {
     let client_opt = shared.tor.lock().unwrap();
     if let Some(handle) = client_opt.as_ref() {
@@ -351,8 +410,7 @@ fn rotate_circuits(shared: &Arc<Shared>, reason: &str) {
     shared
         .last_auto_reconnect_ms
         .store(now_ms(), Ordering::SeqCst);
-    // NEWNYM-Aequivalent: neue Identitaeten genuegen; Ratelimit einhalten.
-    shared.log(format!("Relay-Wechsel ({reason}) -> neue Circuits (Epoche)."));
+    shared.log(format!("Relay switch ({reason}) -> new circuits (new epoch)."));
 }
 
 // --------------------------------------------------------------- JD helpers
@@ -368,10 +426,9 @@ fn jd_alive() -> bool {
     is_tcp_open(9666, 800) || is_tcp_open(9665, 800)
 }
 
-/// Schreibt ReconnectConfig + LiveHeader + SOCKS-Proxy :9999 (vollstaendiger Satz,
-/// damit JD keine alten Fail-Counter mergt). Reines Datei-Schreiben, kein Netzwerk.
+/// Writes ReconnectConfig + LiveHeader + the SOCKS proxy :9999 (a complete set, so
+/// JD does not merge old fail counters). Only writes files, no network access.
 fn configure_jdownloader(shared: &Arc<Shared>) {
-    let s = shared.settings.lock().unwrap().clone();
     let _ = std::fs::create_dir_all(cfg_dir());
     let reconnect = serde_json::json!({
         "reconnectallowedtointerruptresumabledownloads": true,
@@ -395,9 +452,9 @@ fn configure_jdownloader(shared: &Arc<Shared>) {
         cfg_dir().join("jd.controlling.reconnect.pluginsinc.liveheader.LiveHeaderReconnectSettings.json"),
         serde_json::to_string(&liveheader).unwrap_or_default(),
     );
-    // Proxy-Liste: exakt wie Java (Array mit deaktiviertem NONE + aktivem :9999 SOCKS5
-    // inkl. reconnectSupported/rangeRequestsSupported). Jeder andere aktive Eintrag
-    // (z.B. NONE = direkt) waere ein Leak; falsches Format erkennt JD nicht an.
+    // Proxy list: an array with a disabled NONE entry and the enabled :9999 SOCKS5 entry,
+    // including reconnectSupported/rangeRequestsSupported. Any other enabled entry
+    // (e.g. NONE = direct) would be a leak; a wrong format is not accepted by JD.
     let none_entry = "{\"filter\":null,\"proxy\":{\"address\":null,\"password\":null,\"port\":80,\"type\":\"NONE\",\
         \"username\":null,\"connectMethodPrefered\":false,\"preferNativeImplementation\":false,\
         \"resolveHostName\":false},\"enabled\":false,\"pac\":false,\"rangeRequestsSupported\":true,\"reconnectSupported\":true}";
@@ -409,9 +466,8 @@ fn configure_jdownloader(shared: &Arc<Shared>) {
         cfg_dir().join("org.jdownloader.settings.InternetConnectionSettings.customproxylist.json"),
         format!("[{none_entry},{entry_9999}]"),
     );
-    // Download-Autostart: JD muss Downloads nach (Neu-)Start von selbst beginnen,
-    // sonst steht die Queue bei 0.0 KiB/s und kein Watchdog der Welt hilft.
-    // (ONLY_IF_EXIT_WITH_RUNNING_DOWNLOADS + sauberer Exit = nie Autostart.)
+    // Download autostart: JD must start downloads by itself after a (re)start,
+    // otherwise the queue sits at 0 KiB/s and no watchdog can help.
     let general = cfg_dir().join("org.jdownloader.settings.GeneralSettings.json");
     if let Ok(text) = std::fs::read_to_string(&general) {
         if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -423,35 +479,41 @@ fn configure_jdownloader(shared: &Arc<Shared>) {
             if changed {
                 if let Ok(out) = serde_json::to_string_pretty(&v) {
                     let _ = std::fs::write(&general, out);
-                    shared.log("JD-Autostart aktiviert (autostartdownloadoption=ALWAYS).".to_string());
+                    shared.log("JD autostart enabled (autostartdownloadoption=ALWAYS).".to_string());
                 }
             }
         }
     }
-    shared.log("JD-Konfiguration geschrieben (Reconnect + Proxy :9999).".to_string());
-    drop(s);
+    shared.log("JD configuration written (reconnect + proxy :9999).".to_string());
 }
 
 fn ensure_jdownloader_running(shared: &Arc<Shared>) {
     if jd_alive() {
         return;
     }
-    shared.log("JDownloader laeuft nicht -> starte JDownloader.jar.".to_string());
     let jar = jd_dir().join("JDownloader.jar");
-    let _ = std::process::Command::new("java")
+    if !jar.is_file() {
+        shared.log(format!("JDownloader.jar not found in {} - cannot start JD.", jd_dir().display()));
+        return;
+    }
+    shared.log("JDownloader is not running -> starting JDownloader.jar.".to_string());
+    if let Err(e) = std::process::Command::new("java")
         .arg("-jar")
         .arg(&jar)
         .current_dir(jd_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        shared.log(format!("Could not start `java` (is Java installed and on PATH?): {e}"));
+    }
 }
 
-/// JD-Neustart: erst SIGTERM (graceful wie Java: Queue/State wird gespeichert),
-/// dann notfalls SIGKILL. Config schreiben, waehrend JD tot ist (kein In-Memory-Merge).
+/// JD restart: SIGTERM first (graceful: the queue/state is saved), SIGKILL as a
+/// last resort. The configuration is written while JD is stopped (no in-memory merge).
 fn restart_jdownloader(shared: &Arc<Shared>, reason: &str) {
-    shared.log(format!("JD-Neustart ({reason}): stoppe JDownloader ..."));
+    shared.log(format!("JD restart ({reason}): stopping JDownloader ..."));
     let is_jd = |p: &sysinfo::Process| {
         let cmd = p
             .cmd()
@@ -459,7 +521,7 @@ fn restart_jdownloader(shared: &Arc<Shared>, reason: &str) {
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        cmd.contains("JDownloader.jar") && !cmd.contains("JTorProxy")
+        cmd.contains("JDownloader.jar")
     };
     let mut sys = sysinfo::System::new_all();
     for proc in sys.processes().values() {
@@ -467,7 +529,7 @@ fn restart_jdownloader(shared: &Arc<Shared>, reason: &str) {
             proc.kill_with(sysinfo::Signal::Term);
         }
     }
-    // Bis zu 20s auf sauberen Exit warten, dann hart nachraeumen (wie Java).
+    // Wait up to 20 s for a clean exit, then clean up forcefully.
     for _ in 0..40 {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         if !sys.processes().values().any(|p| is_jd(p)) && !jd_alive() {
@@ -478,17 +540,17 @@ fn restart_jdownloader(shared: &Arc<Shared>, reason: &str) {
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for proc in sys.processes().values() {
         if is_jd(proc) {
-            shared.log(format!("JD-Prozess {} haengt -> SIGKILL.", proc.pid()));
+            shared.log(format!("JD process {} is hanging -> SIGKILL.", proc.pid()));
             proc.kill();
         }
     }
     std::thread::sleep(Duration::from_secs(2));
     configure_jdownloader(shared);
     ensure_jdownloader_running(shared);
-    shared.log(format!("JD-Neustart abgeschlossen ({reason})."));
+    shared.log(format!("JD restart finished ({reason})."));
 }
 
-/// Fasst die JD-Downloadqueue aus dem neuesten downloadList*.zip zusammen.
+/// Summarizes the JD download queue from the newest downloadList*.zip.
 fn read_queue_summary() -> String {
     let mut best: Option<PathBuf> = None;
     let mut best_n: i64 = -1;
@@ -521,10 +583,10 @@ fn read_queue_summary() -> String {
             }
         }
     }
-    format!("Queue: {files} Dateien ({:.1} MiB)", bytes as f64 / 1048576.0)
+    format!("Queue: {files} files ({:.1} MiB)", bytes as f64 / 1048576.0)
 }
 
-// --------------------------------------------------------------- SOCKS5-Multiplexer :9999
+// --------------------------------------------------------------- SOCKS5 multiplexer :9999
 fn java_hash(s: &str) -> i32 {
     let mut h: i32 = 0;
     for c in s.encode_utf16() {
@@ -547,7 +609,7 @@ fn record_fail(shared: &Arc<Shared>, idx: usize, reason: &str) {
     let n = shared.health[idx].fails.fetch_add(1, Ordering::SeqCst) + 1;
     if n >= RELAY_MAX_FAILS {
         shared.health[idx].fails.store(0, Ordering::SeqCst);
-        quarantine(shared, idx, &format!("Fail-Connects ({n}x): {reason}"));
+        quarantine(shared, idx, &format!("failed connects ({n}x): {reason}"));
     }
 }
 
@@ -560,12 +622,11 @@ fn quarantine(shared: &Arc<Shared>, idx: usize, reason: &str) {
         }
     }
     if usable <= 2 {
-        // Nie alle auf einmal sperren: nur Epoche weiterdrehen (Traffic wandert),
-        // Identitaeten behalten (kein Circuit-Neuaufbau-Sturm).
+        // Never ban everything at once: only advance the epoch (traffic moves on)
+        // and keep the identities (no storm of circuit rebuilds).
         shared.epoch.fetch_add(1, Ordering::SeqCst);
         shared.log(format!(
-            "Relay :{} auffällig ({reason}) -> Epoche weiter, keine Sperre (nur {usable} benutzbar).",
-            RELAY_BASE_PORT + idx as u16
+            "Relay #{idx} flagged ({reason}) -> epoch advanced, no ban (only {usable} usable)."
         ));
         return;
     }
@@ -573,21 +634,20 @@ fn quarantine(shared: &Arc<Shared>, idx: usize, reason: &str) {
         .banned_until_ms
         .store(now + RELAY_BAN_MS as i64, Ordering::SeqCst);
     shared.health[idx].slow_ticks.store(0, Ordering::SeqCst);
-    // Nur Epoche drehen: Traffic meidet das Relay sofort; bestehende Circuits
-    // anderer Relays bleiben erhalten (kein Neuaufbau-Sturm wie bei Voll-Rotation).
+    // Only advance the epoch: traffic avoids this relay immediately while the
+    // circuits of the other relays stay intact (no rebuild storm like a full rotation).
     shared.epoch.fetch_add(1, Ordering::SeqCst);
     shared
         .last_auto_reconnect_ms
         .store(now, Ordering::SeqCst);
     shared.log(format!(
-        "Relay :{} quarantiniert ({reason}) -> Epoche {}, Sperre 5 Min.",
-        RELAY_BASE_PORT + idx as u16,
+        "Relay #{idx} quarantined ({reason}) -> epoch {}, banned for 5 min.",
         shared.epoch.load(Ordering::SeqCst)
     ));
 }
 
-/// Token-Bucket: blockiert (async) bis `n` Bytes im Budget sind. Geteilt über
-/// alle Streams -> Gesamt-Durchsatz des Proxys <= Limit. `0`/deaktiviert = frei.
+/// Token bucket: blocks (async) until `n` bytes fit in the budget. Shared across
+/// all streams, so the total proxy throughput stays <= the limit. Disabled = free.
 async fn throttle_wait(shared: &Arc<Shared>, n: usize) {
     let rate_bps: f64 = {
         let s = shared.settings.lock().unwrap();
@@ -604,7 +664,7 @@ async fn throttle_wait(shared: &Arc<Shared>, n: usize) {
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(th.last).as_secs_f64().max(0.0);
         th.last = now;
-        // Burst: max. 1s Rate (kurze Spitzen ok, Durchschnitt == Limit).
+        // Burst: at most 1 s of rate (short peaks are fine, the average equals the limit).
         th.tokens = (th.tokens + elapsed * rate_bps).min(rate_bps);
         th.tokens -= n as f64;
         if th.tokens >= 0.0 {
@@ -633,7 +693,7 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         let mut methods = vec![0u8; n];
         down.read_exact(&mut methods).await?;
         down.write_all(&[0x05, 0x00]).await?;
-        // 2) CONNECT-Request.
+        // 2) CONNECT request.
         let mut head = [0u8; 4];
         down.read_exact(&mut head).await?;
         if head[0] != 0x05 || head[1] != 0x01 {
@@ -655,7 +715,7 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             0x04 => {
                 let mut b = [0u8; 16];
                 down.read_exact(&mut b).await?;
-                b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(":")
+                std::net::Ipv6Addr::from(b).to_string()
             }
             _ => {
                 down.write_all(&[0x05, 0x08, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -665,17 +725,15 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         let mut pb = [0u8; 2];
         down.read_exact(&mut pb).await?;
         let port = u16::from_be_bytes(pb);
-        // Soft-Cap gleichzeitiger Streams.
+        // Soft cap on concurrent streams.
         if conc > max_conn {
-            shared.log(format!("Max-Connections erreicht ({conc}/{max_conn}) -> Stream fuer {host} abgewiesen."));
+            shared.log(format!("Max connections reached ({conc}/{max_conn}) -> stream for {host} rejected."));
             down.write_all(&[0x05, 0x05, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             return Ok(());
         }
-        // Warten statt ablehnen: Während des arti-Bootstraps (keine Circuits)
-        // wuerde ein sofortiges 0x05 JD dazu bringen, den Proxy pro Hoster zu
-        // bannen (banlist) -> danach dauerhaft 0 Traffic. Lieber bis zu 120s
-        // auf fertige Identitaeten warten; erst dann wirklich verbinden.
-        // (JD wartet bei Downloads geduldig; ein schneller 0x05 waere fatal.)
+        // Wait instead of rejecting: while arti is bootstrapping (no circuits yet) an
+        // immediate error would make JD ban the proxy per host, and then no traffic
+        // flows at all. Wait up to 120 s for ready identities before connecting.
         let mut waited = 0;
         loop {
             let ready = {
@@ -688,12 +746,12 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             waited += 1;
         }
-        // Bis zu 3 Versuche auf verschiedenen Relays (ArtiHop-Muster): schlaegt ein
-        // frischer Circuit fehl, den naechsten nehmen statt sofort 0x05.
+        // Up to 3 attempts on different relays: if a fresh circuit fails, take the
+        // next one instead of returning an error right away.
         let epoch = shared.epoch.load(Ordering::SeqCst);
         let start = (java_hash(&host.to_lowercase()) as i64 + epoch as i64).rem_euclid(RELAY_COUNT as i64) as usize;
         let mut attempt_order: Vec<usize> = (0..RELAY_COUNT).map(|a| (start + a) % RELAY_COUNT).collect();
-        // Benutzbare zuerst, gesperrte ans Ende (Notfall-Fallback statt Totalausfall).
+        // Usable relays first, banned ones last (emergency fallback instead of a total outage).
         attempt_order.sort_by_key(|&idx| !relay_usable(&shared, idx));
         let mut last_err = String::new();
         let mut connected: Option<(usize, ArtiHandle, arti_client::DataStream)> = None;
@@ -718,23 +776,23 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
                     record_fail(&shared, idx, &format!("arti connect: {last_err}"));
                 }
                 Err(_) => {
-                    last_err = "connect-timeout 45s".to_string();
-                    record_fail(&shared, idx, "arti connect-timeout 45s");
+                    last_err = "connect timeout 45s".to_string();
+                    record_fail(&shared, idx, "arti connect timeout 45s");
                 }
             }
         }
         let (idx, _identity, up) = match connected {
             Some(c) => c,
             None => {
-                shared.log(format!("Alle Relay-Versuche fuer {host}:{port} fehlgeschlagen ({last_err}) -> SOCKS-Fehler."));
+                shared.log(format!("All relay attempts for {host}:{port} failed ({last_err}) -> SOCKS error."));
                 let _ = down.write_all(&[0x05, 0x05, 0, 1, 0, 0, 0, 0, 0, 0]).await;
                 return Ok(());
             }
         };
         down.write_all(&[0x05, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        shared.log(format!("Relay :{} -> {host}:{port} verbunden (Versuch {tried}/3).", RELAY_BASE_PORT + idx as u16));
-        // Gezaehltes Pumpen in beide Richtungen (Echtzeit-Bytes fuers Health-/
-        // Watchdog-Monitoring; copy_bidirectional meldet erst am Stream-Ende).
+        shared.log(format!("Relay #{idx} -> {host}:{port} connected (attempt {tried}/3)."));
+        // Counted pumping in both directions (real-time bytes for health/watchdog
+        // monitoring; copy_bidirectional only reports at the end of the stream).
         let counter = &shared.health[idx].bytes;
         let t0 = std::time::Instant::now();
         let pump: anyhow::Result<()> = async {
@@ -776,8 +834,8 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
             let dt = t0.elapsed().as_secs_f64();
             let bytes = counter.load(Ordering::SeqCst);
             match (&r1, &r2) {
-                (Ok(()), Ok(())) => shared.log(format!("Stream {host}:{port} Ende nach {dt:.1}s, Relay-Bytes total {bytes}.")),
-                _ => shared.log(format!("Stream {host}:{port} Abriss nach {dt:.1}s: up={:?} down={:?}.", r1.as_ref().err(), r2.as_ref().err())),
+                (Ok(()), Ok(())) => shared.log(format!("Stream {host}:{port} ended after {dt:.1}s, relay bytes total {bytes}.")),
+                _ => shared.log(format!("Stream {host}:{port} aborted after {dt:.1}s: up={:?} down={:?}.", r1.as_ref().err(), r2.as_ref().err())),
             }
             r1?;
             r2?;
@@ -786,16 +844,16 @@ async fn handle_client(shared: Arc<Shared>, mut down: tokio::net::TcpStream) {
         .await;
         if let Err(e) = pump {
             let msg = format!("{e:#}").to_lowercase();
-            // Normales Tor-Close (Antwort fertig, Circuit zu) ist kein Relay-Fehler.
+            // A normal Tor close (response finished, circuit closed) is not a relay failure.
             let benign = msg.contains("not connected")
                 || msg.contains("closed")
                 || msg.contains("eof")
                 || msg.contains("reset")
                 || msg.contains("broken pipe");
             if benign {
-                shared.log(format!("Stream {host}:{port} normal zu (Tor-Close)."));
+                shared.log(format!("Stream {host}:{port} closed normally (Tor close)."));
             } else {
-                record_fail(&shared, idx, &format!("stream-abriss: {e:#}"));
+                record_fail(&shared, idx, &format!("stream aborted: {e:#}"));
             }
         }
         Ok(())
@@ -811,34 +869,34 @@ async fn run_socks(shared: Arc<Shared>) {
     let lis = match tokio::net::TcpListener::bind((HOST, LISTEN_PORT)).await {
         Ok(l) => l,
         Err(e) => {
-            shared.log(format!(":9999 Bind fehlgeschlagen (laeuft schon eine Instanz?): {e}"));
+            shared.log(format!("Binding :{LISTEN_PORT} failed (is another instance running?): {e}"));
             return;
         }
     };
-    shared.log(format!("SOCKS-Multiplexer auf {HOST}:{LISTEN_PORT} (10 logische arti-Relays)."));
+    shared.log(format!("SOCKS multiplexer on {HOST}:{LISTEN_PORT} (10 logical arti relays)."));
     loop {
         match lis.accept().await {
             Ok((s, _)) => {
                 tokio::spawn(handle_client(shared.clone(), s));
             }
             Err(e) => {
-                shared.log(format!("Accept-Fehler :9999: {e}"));
+                shared.log(format!("Accept error on :{LISTEN_PORT}: {e}"));
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
     }
 }
 
-// --------------------------------------------------------------- Reconnect-Endpoint :9998
+// --------------------------------------------------------------- Reconnect endpoint :9998
 async fn run_reconnect(shared: Arc<Shared>) {
     let lis = match tokio::net::TcpListener::bind((HOST, RECONNECT_PORT)).await {
         Ok(l) => l,
         Err(e) => {
-            shared.log(format!(":9998 Bind fehlgeschlagen: {e}"));
+            shared.log(format!("Binding :{RECONNECT_PORT} failed: {e}"));
             return;
         }
     };
-    shared.log(format!("JTorProxy Reconnect endpoint http://{HOST}:{RECONNECT_PORT}/reconnect"));
+    shared.log(format!("Reconnect endpoint http://{HOST}:{RECONNECT_PORT}/reconnect"));
     loop {
         let (mut s, _) = match lis.accept().await {
             Ok(x) => x,
@@ -849,10 +907,10 @@ async fn run_reconnect(shared: Arc<Shared>) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut tmp = [0u8; 2048];
             let _ = tokio::time::timeout(Duration::from_secs(15), s.read(&mut tmp)).await;
-            // JEDER Ruf rotiert (kein OK-ohne-Switch: das erzeugte JD-Fails).
+            // EVERY call rotates (an OK without a switch made JD count failures).
             let now = now_ms();
             if now - shared.last_effective_reconnect_ms.load(Ordering::SeqCst) < 500 {
-                shared.log("Reconnect-Hammer -> trotzdem Switch.".to_string());
+                shared.log("Reconnect hammering -> switching anyway.".to_string());
             }
             {
                 let window = shared.reconnect_window_start_ms.load(Ordering::SeqCst);
@@ -863,10 +921,10 @@ async fn run_reconnect(shared: Arc<Shared>) {
                 *shared.reconnect_count_hour.lock().unwrap() += 1;
             }
             shared.last_effective_reconnect_ms.store(now, Ordering::SeqCst);
-            rotate_circuits(&shared, "reconnect-endpoint");
+            rotate_circuits(&shared, "reconnect endpoint");
             let n = *shared.reconnect_count_hour.lock().unwrap();
             *shared.last_reconnect_info.lock().unwrap() =
-                format!("Switch (Epoche {}) | #{n}/h", shared.epoch.load(Ordering::SeqCst));
+                format!("Switch (epoch {}) | #{n}/h", shared.epoch.load(Ordering::SeqCst));
             let body = b"OK";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -878,7 +936,7 @@ async fn run_reconnect(shared: Arc<Shared>) {
     }
 }
 
-// --------------------------------------------------------------- JD-Log-Scans
+// --------------------------------------------------------------- JD log scans
 fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
     let data = std::fs::read(path).ok()?;
     let start = data.len().saturating_sub(max_bytes as usize);
@@ -906,38 +964,35 @@ fn newest_log_dirs() -> Vec<PathBuf> {
     dirs.into_iter().take(2).map(|(_, p)| p).collect()
 }
 
+/// Scans the recent JD logs for known error messages. The result is only shown in
+/// the GUI status line; it does not trigger any automatic action.
 fn scan_jd_errors() -> Option<String> {
-    // [Suchbegriff, Fehler-ID, retryable]
-    const TABLE: &[(&str, &str, bool)] = &[
-        ("you've reached your daily downloads limit", "DAILY-LIMIT (60-Min-Retry)", true),
-        ("you have reached your daily downloads limit", "DAILY-LIMIT (60-Min-Retry)", true),
-        ("daily downloads limit", "DAILY-LIMIT (60-Min-Retry)", true),
-        ("error_ip_blocked", "IP-BLOCK (Hoster)", true),
-        ("download-timer-seconds", "HOSTER-WARTEZEIT (Timer)", true),
-        ("error_temp", "HOSTER TEMPORAER UNAVAILABLE", true),
-        ("temporarily unavailable", "HOSTER TEMPORAER UNAVAILABLE", true),
-        ("too many requests", "HTTP 429 (Rate-Limit)", true),
-        ("error_retry", "HOSTER-RETRY", true),
-        ("limit reached", "LIMIT ERREICHT", true),
-        ("ip blocked", "IP-BLOCK", true),
-        ("ip-block", "IP-BLOCK", true),
-        ("just a moment", "CLOUDFLARE-CHALLENGE", true),
-        ("attention required", "CLOUDFLARE-BLOCK", true),
-        ("cf-challenge", "CLOUDFLARE-CHALLENGE", true),
-        ("error 1020", "CLOUDFLARE-BLOCK (1020)", true),
-        ("error 1015", "CLOUDFLARE RATELIMIT (1015)", true),
-        ("socks error", "SOCKS-FEHLER", true),
-        ("socks5 error", "SOCKS-FEHLER", true),
-        ("connection reset", "CONNECTION RESET", true),
-        ("connection timed out", "CONNECT-TIMEOUT", true),
-        ("read timed out", "READ-TIMEOUT", true),
-        ("proxy error", "PROXY-FEHLER", true),
-        ("zu oft fehlgeschlagen", "RECONNECT-DEAKTIVIERT (Fail-Counter voll)", true),
-        ("auto-reconnect ist nun deaktiviert", "RECONNECT-DEAKTIVIERT (Fail-Counter voll)", true),
-        ("reconnect failed", "RECONNECT-FEHLGESCHLAGEN", true),
-        ("keine neue ip", "RECONNECT-KEINE-NEUE-IP", true),
-        ("premium required", "PREMIUM erforderlich (fatal)", false),
-        ("file not found", "DATEI OFFLINE (fatal)", false),
+    // (search term in lower case, label). Some terms are the German texts of JD's own log.
+    const TABLE: &[(&str, &str)] = &[
+        ("you've reached your daily downloads limit", "daily download limit"),
+        ("you have reached your daily downloads limit", "daily download limit"),
+        ("daily downloads limit", "daily download limit"),
+        ("error_ip_blocked", "host reports IP blocked"),
+        ("download-timer-seconds", "host wait timer"),
+        ("error_temp", "host temporarily unavailable"),
+        ("temporarily unavailable", "host temporarily unavailable"),
+        ("too many requests", "HTTP 429 (rate limit)"),
+        ("limit reached", "limit reached"),
+        ("ip blocked", "IP blocked"),
+        ("just a moment", "Cloudflare challenge"),
+        ("attention required", "Cloudflare block"),
+        ("socks error", "SOCKS error"),
+        ("socks5 error", "SOCKS error"),
+        ("connection reset", "connection reset"),
+        ("connection timed out", "connect timeout"),
+        ("read timed out", "read timeout"),
+        ("proxy error", "proxy error"),
+        ("zu oft fehlgeschlagen", "reconnect disabled (fail counter full)"),
+        ("auto-reconnect ist nun deaktiviert", "reconnect disabled (fail counter full)"),
+        ("reconnect failed", "reconnect failed"),
+        ("keine neue ip", "reconnect gave no new IP"),
+        ("premium required", "premium required"),
+        ("file not found", "file offline"),
     ];
     let cutoff = now_ms() - 15 * 60 * 1000;
     for dir in newest_log_dirs() {
@@ -976,12 +1031,9 @@ fn scan_jd_errors() -> Option<String> {
             }
             let Some(txt) = read_tail(&f, 200 * 1024) else { continue };
             let low = txt.to_lowercase();
-            for (kw, id, retryable) in TABLE {
+            for (kw, label) in TABLE {
                 if low.contains(kw) {
-                    if !retryable {
-                        return None; // fatal: kein Auto-Retry (Aufrufer nutzt lastJDerror-Pfad nicht)
-                    }
-                    return Some(id.to_string());
+                    return Some(label.to_string());
                 }
             }
         }
@@ -1000,7 +1052,7 @@ fn extract_captcha_id(url: &str) -> i64 {
     }).unwrap_or(0)
 }
 
-/// Neueste JD-Captcha-URL (Original-Schreibung, case-insensitiv gesucht).
+/// Newest JD captcha URL (original spelling, searched case-insensitively).
 fn scan_captchas() -> Option<String> {
     let mut best: Option<String> = None;
     let mut best_id: i64 = -1;
@@ -1043,41 +1095,36 @@ fn scan_captchas() -> Option<String> {
     best
 }
 
-/// Captcha-URL nur im Tor Browser oeffnen (localhost ist dort erreichbar).
+/// Opens a captcha URL in Tor Browser only (localhost is reachable there).
 fn open_in_tor_browser(shared: &Arc<Shared>, url: &str) {
     let ok = url.to_lowercase().starts_with("http://127.0.0.1:")
         && url.to_lowercase().contains("/captcha/");
     if !ok {
-        shared.log(format!("Captcha abgelehnt (keine lokale JD-Captcha-URL): {url}"));
+        shared.log(format!("Captcha rejected (not a local JD captcha URL): {url}"));
         return;
     }
     if cfg!(target_os = "macos") {
         match std::process::Command::new("open").args(["-a", "Tor Browser", url]).spawn() {
-            Ok(_) => shared.log(format!("Captcha im Tor Browser geoeffnet: {url}")),
-            Err(e) => shared.log(format!("Tor Browser Start fehlgeschlagen: {e}")),
+            Ok(_) => shared.log(format!("Captcha opened in Tor Browser: {url}")),
+            Err(e) => shared.log(format!("Could not start Tor Browser: {e}")),
         }
     } else {
-        shared.log(format!("Captcha bitte manuell im Tor Browser oeffnen: {url}"));
+        shared.log(format!("Please open the captcha in Tor Browser manually: {url}"));
     }
-}
-
-fn is_hard_limit(err: &str) -> bool {
-    err.contains("DAILY-LIMIT") || err.contains("IP-BLOCK") || err.contains("RECONNECT-DEAKTIVIERT")
-        || err.contains("RECONNECT-FEHLGESCHLAGEN") || err.contains("RECONNECT-KEINE-NEUE-IP")
 }
 
 // --------------------------------------------------------------- Monitor
 async fn monitor_loop(shared: Arc<Shared>) {
     loop {
         let alive = jd_alive();
-        *shared.jd_status.lock().unwrap() = if alive { "läuft".to_string() } else { "gestoppt (wird neu gestartet...)".to_string() };
+        *shared.jd_status.lock().unwrap() = if alive { "running".to_string() } else { "stopped (restarting...)".to_string() };
         if !alive {
             ensure_jdownloader_running(&shared);
         }
         *shared.jd_queue.lock().unwrap() = read_queue_summary();
         let queue_n: i64 = shared.jd_queue.lock().unwrap()
             .split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        // Gesamtdurchsatz (eine Baseline-Runde), danach vergleichende Slow-Erkennung.
+        // Total throughput over one tick, then comparative slowness detection.
         let mut deltas = [0u64; RELAY_COUNT];
         let mut total_delta: u64 = 0;
         for i in 0..RELAY_COUNT {
@@ -1088,11 +1135,12 @@ async fn monitor_loop(shared: Arc<Shared>) {
             deltas[i] = delta;
             total_delta += delta;
         }
-        let total_kib = total_delta as f64 / 10240.0; // ~5s-Tick
-        // Pro-Relay Slow-Erkennung NUR vergleichend: Quarantaene nur, wenn insgesamt
-        // sichtbar Traffic fliesst (>= 10 KiB/s), dieses Relay aber trotz Hits quasi
-        // steht (< 0,5 KiB/s). Bei Gesamt-Tröpfeln ist Tor als Ganzes langsam – kein
-        // einzelnes Relay schuld, kein Neuaufbau-Sturm (der wuerde alles noch langsamer machen).
+        let total_kib = total_delta as f64 / 10240.0; // ~5 s tick
+        // Per-relay slowness detection is purely comparative: quarantine only if
+        // visible traffic flows overall (>= 10 KiB/s) but this relay is nearly
+        // idle (< 0.5 KiB/s) despite hits. If everything just trickles, Tor as a
+        // whole is slow and no single relay is to blame; a rebuild storm would make
+        // everything even slower.
         if alive && queue_n > 0 && total_kib >= 10.0 {
             for i in 0..RELAY_COUNT {
                 let kib = deltas[i] as f64 / 10240.0;
@@ -1102,7 +1150,7 @@ async fn monitor_loop(shared: Arc<Shared>) {
                     let t = shared.health[i].slow_ticks.fetch_add(1, Ordering::SeqCst) + 1;
                     if t + 1 >= RELAY_SLOW_TICKS {
                         shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
-                        quarantine(&shared, i, &format!("Ausreisser ({kib:.1} KiB/s bei {total_kib:.1} gesamt)"));
+                        quarantine(&shared, i, &format!("outlier ({kib:.1} KiB/s at {total_kib:.1} total)"));
                     }
                 } else if kib >= RELAY_SLOW_KIBS {
                     shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
@@ -1113,22 +1161,21 @@ async fn monitor_loop(shared: Arc<Shared>) {
                 shared.health[i].slow_ticks.store(0, Ordering::SeqCst);
             }
         }
-        // Stall: NUR bei absolutem Null-Fortschritt ueber 60s rotieren. Traeufelnder
-        // Traffic (< Schwelle, aber > 0) bedeutet funktionierende Circuits – Rotation
-        // wuerde sie zerstoeren und alles von vorn beginnen (Rotations-Spirale).
+        // Stall: only rotate on absolutely zero progress for 60 s. Trickling traffic
+        // (below a threshold but above 0) means working circuits; rotating would
+        // destroy them and start over (rotation spiral).
         if alive && queue_n > 0 && total_delta == 0 {
             *shared.stall_ticks.lock().unwrap() += 1;
         } else {
             *shared.stall_ticks.lock().unwrap() = 0;
         }
-        if let Some(err) = scan_jd_errors() {
-            *shared.jd_error.lock().unwrap() = err;
-        }
+        // Status line only: show the most recent JD error, if any.
+        *shared.jd_error.lock().unwrap() = scan_jd_errors().unwrap_or_else(|| "-".to_string());
         if let Some(url) = scan_captchas() {
             let mut last = shared.last_captcha_url.lock().unwrap();
             if last.as_deref() != Some(&url) {
                 *last = Some(url.clone());
-                shared.log(format!("JD-Captcha erkannt: {url}"));
+                shared.log(format!("JD captcha detected: {url}"));
                 if shared.settings.lock().unwrap().auto_open_captcha
                     && shared.last_opened_captcha.lock().unwrap().as_deref() != Some(&url) {
                     *shared.last_opened_captcha.lock().unwrap() = Some(url.clone());
@@ -1137,46 +1184,20 @@ async fn monitor_loop(shared: Arc<Shared>) {
             }
         }
         let now = now_ms();
-        let err = shared.jd_error.lock().unwrap().clone();
-        let trigger: Option<String> = if err != "-" {
-            Some(err.clone())
-        } else if *shared.stall_ticks.lock().unwrap() >= 12 {
-            Some("Stall (0 KiB/s trotz Queue, 60s)".to_string())
-        } else {
-            None
-        };
-        if let Some(t) = trigger {
-            if now - shared.last_auto_reconnect_ms.load(Ordering::SeqCst) > 300_000 {
-                let max = shared.settings.lock().unwrap().max_auto_retries;
-                let mut count = shared.auto_retry_count.lock().unwrap();
-                if max <= 0 || *count < max {
-                    *count += 1;
-                    let n = *count;
-                    rotate_circuits(&shared, &format!("{t} [Auto-Retry {n}]"));
-                    *shared.stall_ticks.lock().unwrap() = 0;
-                    *shared.max_retries_reached.lock().unwrap() = false;
-                } else if !*shared.max_retries_reached.lock().unwrap() {
-                    *shared.max_retries_reached.lock().unwrap() = true;
-                    shared.log(format!("Max Auto-Retries erreicht ({max}) -> kein automatischer Wechsel mehr."));
-                }
-            }
-        }
-        if is_hard_limit(&err)
-            && shared.settings.lock().unwrap().auto_restart_jd_on_limit
-            && alive
-            && now - shared.last_auto_jd_restart_ms.load(Ordering::SeqCst) > 10 * 60 * 1000
+        if *shared.stall_ticks.lock().unwrap() >= 12
+            && now - shared.last_auto_reconnect_ms.load(Ordering::SeqCst) > 300_000
         {
             let max = shared.settings.lock().unwrap().max_auto_retries;
             let mut count = shared.auto_retry_count.lock().unwrap();
             if max <= 0 || *count < max {
                 *count += 1;
                 let n = *count;
-                shared.last_auto_jd_restart_ms.store(now, Ordering::SeqCst);
-                *shared.jd_error.lock().unwrap() = "-".to_string();
+                rotate_circuits(&shared, &format!("stall (0 KiB/s despite queue, 60s) [auto retry {n}]"));
                 *shared.stall_ticks.lock().unwrap() = 0;
-                let ec = err.clone();
-                let s2 = shared.clone();
-                tokio::task::spawn_blocking(move || restart_jdownloader(&s2, &format!("Auto: {ec} [Auto-Retry {n}]")));
+                *shared.max_retries_reached.lock().unwrap() = false;
+            } else if !*shared.max_retries_reached.lock().unwrap() {
+                *shared.max_retries_reached.lock().unwrap() = true;
+                shared.log(format!("Max auto retries reached ({max}) -> no more automatic switching."));
             }
         }
         check_speed_watchdog(&shared, total_kib, queue_n, alive, now);
@@ -1184,7 +1205,7 @@ async fn monitor_loop(shared: Arc<Shared>) {
     }
 }
 
-/// Speed-Watchdog: Dauer-Unterschreitung unter Schwelle trotz Queue -> JD-Neustart.
+/// Speed watchdog: throughput stays below the threshold despite a queue -> JD restart.
 fn check_speed_watchdog(shared: &Arc<Shared>, total_kib: f64, queue_n: i64, alive: bool, now: i64) {
     let (enabled, max_kibs, min_pct, min_secs, max_retry);
     {
@@ -1207,14 +1228,14 @@ fn check_speed_watchdog(shared: &Arc<Shared>, total_kib: f64, queue_n: i64, aliv
         if shared.speed_low_since_ms.load(Ordering::SeqCst) == 0 {
             shared.speed_low_since_ms.store(now, Ordering::SeqCst);
             *shared.speed_watch_info.lock().unwrap() =
-                format!("unter Schwelle ({total_kib:.1} < {threshold:.1} KiB/s) seit 0s");
+                format!("below threshold ({total_kib:.1} < {threshold:.1} KiB/s) for 0s");
             shared.log(format!(
-                "Speed-Watchdog: unter Schwelle ({total_kib:.1} < {threshold:.1} KiB/s), max {min_secs}s."
+                "Speed watchdog: below threshold ({total_kib:.1} < {threshold:.1} KiB/s), max {min_secs}s."
             ));
         } else {
             let low_secs = (now - shared.speed_low_since_ms.load(Ordering::SeqCst)) / 1000;
             *shared.speed_watch_info.lock().unwrap() =
-                format!("unter Schwelle ({total_kib:.1} < {threshold:.1} KiB/s) seit {low_secs}s");
+                format!("below threshold ({total_kib:.1} < {threshold:.1} KiB/s) for {low_secs}s");
             if low_secs >= min_secs
                 && now - shared.last_auto_jd_restart_ms.load(Ordering::SeqCst) > 10 * 60 * 1000
             {
@@ -1225,11 +1246,11 @@ fn check_speed_watchdog(shared: &Arc<Shared>, total_kib: f64, queue_n: i64, aliv
                     shared.last_auto_jd_restart_ms.store(now, Ordering::SeqCst);
                     shared.speed_low_since_ms.store(0, Ordering::SeqCst);
                     *shared.stall_ticks.lock().unwrap() = 0;
-                    *shared.speed_watch_info.lock().unwrap() = "Neustart ausgeloest".to_string();
-                    shared.log(format!("Speed-Watchdog: {low_secs}s unter {threshold:.1} KiB/s -> JD-Neustart [Auto-Retry {n}]."));
+                    *shared.speed_watch_info.lock().unwrap() = "restart triggered".to_string();
+                    shared.log(format!("Speed watchdog: {low_secs}s below {threshold:.1} KiB/s -> JD restart [auto retry {n}]."));
                     let s2 = shared.clone();
                     tokio::task::spawn_blocking(move || {
-                        restart_jdownloader(&s2, &format!("Auto Speed-Watchdog ({low_secs}s < {threshold:.1} KiB/s) [Auto-Retry {n}]"))
+                        restart_jdownloader(&s2, &format!("speed watchdog ({low_secs}s < {threshold:.1} KiB/s) [auto retry {n}]"))
                     });
                 }
             }
@@ -1240,9 +1261,9 @@ fn check_speed_watchdog(shared: &Arc<Shared>, total_kib: f64, queue_n: i64, aliv
     }
 }
 
-// --------------------------------------------------------------- Markdown-Export
+// --------------------------------------------------------------- Markdown export
 fn json_string_top(raw: &str, key: &str) -> Option<String> {
-    // Minimaler Top-Level-JSON-Stringleser (kein serde noetig, JDs Format ist stabil).
+    // Minimal top-level JSON string reader (no serde needed, JD's format is stable).
     let bytes = raw.as_bytes();
     let mut i = 0;
     let mut depth = 0;
@@ -1296,7 +1317,7 @@ fn json_string_top(raw: &str, key: &str) -> Option<String> {
                     }
                     i += 1;
                 }
-                i += 1; // schliessendes "
+                i += 1; // closing "
                 if depth != 1 {
                     continue;
                 }
@@ -1330,7 +1351,7 @@ fn first_link_url(raw: &str) -> Option<String> {
             }
         }
     }
-    // Fallback: erstes http(s) im Roheintrag (beliebiges Feld, auch kuenftige).
+    // Fallback: the first http(s) URL in the raw entry (any field, also future ones).
     let mut i = 0;
     while i < raw.len() {
         let rest = &raw[i..];
@@ -1353,8 +1374,8 @@ fn first_link_url(raw: &str) -> Option<String> {
     None
 }
 
-/// Exportiert alle JD-Links (downloadList + linkcollector) als Markdown.
-/// Rueckgabe: (total, mit Adresse, Container-verschluesselt).
+/// Exports all JD links (downloadList + linkcollector) as Markdown.
+/// Returns (total, with address, container-encrypted).
 fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize, usize)> {
     let mut lists: Vec<PathBuf> = vec![];
     for prefix in ["downloadList", "linkcollector"] {
@@ -1376,9 +1397,9 @@ fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize
         }
     }
     if lists.is_empty() {
-        anyhow::bail!("keine downloadList*.zip/linkcollector*.zip in {}", cfg.display());
+        anyhow::bail!("no downloadList*.zip/linkcollector*.zip in {}", cfg.display());
     }
-    let mut md = String::from("# JDownloader-Links\n");
+    let mut md = String::from("# JDownloader links\n");
     let (mut total, mut with_addr, mut crypted) = (0, 0, 0);
     for list in &lists {
         let f = std::fs::File::open(list)?;
@@ -1398,14 +1419,14 @@ fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize
         if entries.is_empty() {
             continue;
         }
-        md.push_str(&format!("\n## Quelle: {}\n", list.file_name().unwrap().to_string_lossy()));
+        md.push_str(&format!("\n## Source: {}\n", list.file_name().unwrap().to_string_lossy()));
         let mut pkg = String::new();
         for (key, raw) in &entries {
             let id = key.split('_').next().unwrap_or("");
             if id != pkg {
                 pkg = id.to_string();
                 let pname = entries.get(id).and_then(|p| json_string_top(p, "name"));
-                md.push_str(&format!("\n### {}\n\n", md_text(pname.as_deref().unwrap_or(&format!("Paket {id}")))));
+                md.push_str(&format!("\n### {}\n\n", md_text(pname.as_deref().unwrap_or(&format!("Package {id}")))));
             }
             if !key.contains('_') {
                 continue;
@@ -1413,7 +1434,7 @@ fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize
             let name = json_string_top(raw, "name");
             let host = json_string_top(raw, "host");
             total += 1;
-            md.push_str(&format!("- {}", md_text(name.as_deref().unwrap_or("(ohne Namen)"))));
+            md.push_str(&format!("- {}", md_text(name.as_deref().unwrap_or("(no name)"))));
             match first_link_url(raw) {
                 Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
                     with_addr += 1;
@@ -1425,13 +1446,13 @@ fn export_links_markdown(cfg: &Path, out: &Path) -> anyhow::Result<(usize, usize
                     if let Some(h) = host {
                         md.push_str(&format!(" ({})", md_text(&h)));
                     }
-                    md.push_str(": Container-verschlüsselt (nur in JDownloader nutzbar)\n");
+                    md.push_str(": container-encrypted (usable in JDownloader only)\n");
                 }
                 _ => {
                     if let Some(h) = host {
                         md.push_str(&format!(" ({})", md_text(&h)));
                     }
-                    md.push_str(": ohne Adresse\n");
+                    md.push_str(": no address\n");
                 }
             }
         }
@@ -1494,7 +1515,7 @@ impl GuiApp {
         self.secs_field = secs.to_string();
         self.shared.speed_low_since_ms.store(0, Ordering::SeqCst);
         *self.shared.speed_watch_info.lock().unwrap() = "OK".to_string();
-        self.shared.log(format!("Speed-Watchdog gesetzt: max {kibs} KiB/s, maxConn {mc}, min {pct}%, {secs}s."));
+        self.shared.log(format!("Speed watchdog set: max {kibs} KiB/s, max connections {mc}, min {pct}%, {secs}s."));
     }
 }
 
@@ -1503,9 +1524,9 @@ impl eframe::App for GuiApp {
         let (jd_status, jd_queue, jd_error, recon, watch, active, bootstrap, thr) = {
             let s = self.shared.settings.lock().unwrap();
             let thr = if s.throttle_enabled {
-                format!("Drossel {:.1} MB/s", s.throttle_max_kibs as f64 / 1024.0)
+                format!("throttle {:.1} MB/s", s.throttle_max_kibs as f64 / 1024.0)
             } else {
-                "Drossel aus".to_string()
+                "throttle off".to_string()
             };
             (
                 self.shared.jd_status.lock().unwrap().clone(),
@@ -1519,17 +1540,16 @@ impl eframe::App for GuiApp {
             )
         };
         egui::TopBottomPanel::top("status").show(ctx, |ui| {
-            ui.label(format!("Aktiv auf 127.0.0.1:{LISTEN_PORT} | 10 arti-Relays | Tor-only (arti, kein externes Binary)"));
+            ui.label(format!("Listening on {HOST}:{LISTEN_PORT} | 10 arti identities | Tor only (embedded arti, no external binary)"));
             ui.label(format!("arti: {bootstrap}"));
             ui.label(format!("JD: {jd_status} | {jd_queue}"));
-            ui.label(format!("JD-Fehler: {jd_error} | Reconnect: {recon}"));
-            ui.label(format!("Watchdog: {watch} | {thr} | {active} Conn aktiv"));
+            ui.label(format!("JD error: {jd_error} | Reconnect: {recon}"));
+            ui.label(format!("Watchdog: {watch} | {thr} | {active} active connections"));
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Relays (logisch, arti-Identitaeten)");
+            ui.heading("Relay identities (logical, isolated arti clients)");
             egui::Grid::new("relays").striped(true).show(ui, |ui| {
                 ui.label("Relay");
-                ui.label("Port");
                 ui.label("Status");
                 ui.label("Hits");
                 ui.label("Bytes");
@@ -1537,8 +1557,7 @@ impl eframe::App for GuiApp {
                 for i in 0..RELAY_COUNT {
                     let banned = now_ms() < self.shared.health[i].banned_until_ms.load(Ordering::SeqCst);
                     ui.label(format!("Relay #{i}"));
-                    ui.label(format!("127.0.0.1:{}", RELAY_BASE_PORT + i as u16));
-                    ui.label(if banned { "QUARANTAENE" } else { "OK" });
+                    ui.label(if banned { "QUARANTINED" } else { "OK" });
                     ui.label(format!("{}", self.shared.health[i].hits.load(Ordering::SeqCst)));
                     ui.label(format!("{}", self.shared.health[i].bytes.load(Ordering::SeqCst)));
                     ui.end_row();
@@ -1546,27 +1565,27 @@ impl eframe::App for GuiApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Relay wechseln").clicked() {
-                    rotate_circuits(&self.shared, "manuell (GUI)");
+                if ui.button("Switch circuits").clicked() {
+                    rotate_circuits(&self.shared, "manual (GUI)");
                 }
-                if ui.button("JDownloader starten").clicked() {
+                if ui.button("Start JDownloader").clicked() {
                     let s = self.shared.clone();
                     std::thread::spawn(move || ensure_jdownloader_running(&s));
                 }
-                if ui.button("In JDownloader einrichten").clicked() {
+                if ui.button("Configure JDownloader").clicked() {
                     configure_jdownloader(&self.shared);
                 }
-                if ui.button("Links als Markdown exportieren").clicked() {
+                if ui.button("Export links as Markdown").clicked() {
                     let s = self.shared.clone();
                     std::thread::spawn(move || {
-                        let target = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()) + "/jdownloader-links.md";
-                        match export_links_markdown(&cfg_dir(), Path::new(&target)) {
-                            Ok((t, a, c)) => s.log(format!("Link-Export: {t} Links, {a} mit Adresse, {c} Container-verschluesselt -> {target}")),
-                            Err(e) => s.log(format!("Export fehlgeschlagen: {e:#}")),
+                        let target = home_dir().join("jdownloader-links.md");
+                        match export_links_markdown(&cfg_dir(), &target) {
+                            Ok((t, a, c)) => s.log(format!("Link export: {t} links, {a} with address, {c} container-encrypted -> {}", target.display())),
+                            Err(e) => s.log(format!("Export failed: {e:#}")),
                         }
                     });
                 }
-                if ui.button("Captcha im Tor Browser öffnen").clicked() {
+                if ui.button("Open captcha in Tor Browser").clicked() {
                     if let Some(url) = self.shared.last_captcha_url.lock().unwrap().clone() {
                         *self.shared.last_opened_captcha.lock().unwrap() = Some(url.clone());
                         open_in_tor_browser(&self.shared, &url);
@@ -1576,16 +1595,16 @@ impl eframe::App for GuiApp {
             ui.separator();
             let mut enabled = self.shared.settings.lock().unwrap().speed_watchdog_enabled;
             ui.horizontal(|ui| {
-                ui.checkbox(&mut enabled, "Speed-Watchdog");
+                ui.checkbox(&mut enabled, "Speed watchdog");
                 ui.label("Max MB/s:");
                 ui.text_edit_singleline(&mut self.mb_field);
-                ui.label("Max-Conn:");
+                ui.label("Max connections:");
                 ui.text_edit_singleline(&mut self.conn_field);
                 ui.label("Min %:");
                 ui.text_edit_singleline(&mut self.pct_field);
-                ui.label("Dauer s:");
+                ui.label("Duration s:");
                 ui.text_edit_singleline(&mut self.secs_field);
-                if ui.button("Watchdog setzen").clicked() {
+                if ui.button("Apply watchdog").clicked() {
                     self.apply_watchdog();
                 }
             });
@@ -1595,10 +1614,10 @@ impl eframe::App for GuiApp {
             }
             ui.horizontal(|ui| {
                 let mut thr_on = self.shared.settings.lock().unwrap().throttle_enabled;
-                ui.checkbox(&mut thr_on, "Drossel (Proxy)");
+                ui.checkbox(&mut thr_on, "Proxy throttle");
                 ui.label("Max MB/s:");
                 ui.text_edit_singleline(&mut self.throttle_field);
-                if ui.button("Drossel setzen").clicked() {
+                if ui.button("Apply throttle").clicked() {
                     let mb: f64 = self.throttle_field.replace(',', ".").parse::<f64>().unwrap_or(4.0).clamp(0.1, 1000.0);
                     let mut s = self.shared.settings.lock().unwrap();
                     s.throttle_max_kibs = (mb * 1024.0) as i64;
@@ -1607,12 +1626,12 @@ impl eframe::App for GuiApp {
                     let kibs = s.throttle_max_kibs;
                     drop(s);
                     self.throttle_field = format!("{mb:.1}");
-                    // Bucket neu fuellen, damit das neue Limit sofort gilt.
+                    // Refill the bucket so the new limit applies immediately.
                     *self.shared.throttle.lock().unwrap() = ThrottleState {
                         tokens: kibs as f64 * 1024.0,
                         last: std::time::Instant::now(),
                     };
-                    self.shared.log(format!("Proxy-Drossel gesetzt: {kibs} KiB/s (an={thr_on})."));
+                    self.shared.log(format!("Proxy throttle set: {kibs} KiB/s (on={thr_on})."));
                 }
                 if thr_on != self.shared.settings.lock().unwrap().throttle_enabled {
                     self.shared.settings.lock().unwrap().throttle_enabled = thr_on;
@@ -1621,9 +1640,9 @@ impl eframe::App for GuiApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Max Retries (0=∞):");
+                ui.label("Max retries (0 = unlimited):");
                 ui.text_edit_singleline(&mut self.max_field);
-                if ui.button("Max setzen").clicked() {
+                if ui.button("Apply").clicked() {
                     if let Ok(v) = self.max_field.parse::<i32>() {
                         let v = v.clamp(0, 100);
                         self.shared.settings.lock().unwrap().max_auto_retries = v;
@@ -1631,16 +1650,13 @@ impl eframe::App for GuiApp {
                         self.max_field = v.to_string();
                     }
                 }
-                if ui.button("Retry-Zähler reset").clicked() {
+                if ui.button("Reset retry counter").clicked() {
                     *self.shared.auto_retry_count.lock().unwrap() = 0;
                     *self.shared.max_retries_reached.lock().unwrap() = false;
                 }
-                let mut auto = self.shared.settings.lock().unwrap().auto_restart_jd_on_limit;
-                ui.checkbox(&mut auto, "Auto-Neustart bei Limit");
-                self.shared.settings.lock().unwrap().auto_restart_jd_on_limit = auto;
             });
             ui.separator();
-            ui.label("Debug-Log:");
+            ui.label("Debug log:");
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 for line in self.shared.log_lines.lock().unwrap().iter() {
                     ui.monospace(line);
@@ -1653,15 +1669,24 @@ impl eframe::App for GuiApp {
 
 // --------------------------------------------------------------- main
 fn main() -> anyhow::Result<()> {
+    if !has_jd_jar(&jd_dir()) {
+        eprintln!(
+            "JDownloader.jar not found in {}.\n\
+             Run jtorproxy from inside your JDownloader folder, or point it there with\n\
+             `--jd-dir <path>` or the JDOWNLOADER_DIR environment variable.",
+            jd_dir().display()
+        );
+        std::process::exit(1);
+    }
     acquire_single_instance_lock();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("Tokio-Runtime")?;
+        .context("create Tokio runtime")?;
     let shared = Shared::new();
+    shared.log(format!("jtorproxy starting; JDownloader directory: {}", jd_dir().display()));
     configure_jdownloader(&shared);
     ensure_jdownloader_running(&shared);
-    shared.log("JTorProxy v3 (Rust/arti) startet ...".to_string());
     rt.block_on(async {
         let s = shared.clone();
         tokio::spawn(async move { bootstrap_tor(&s).await });
@@ -1672,18 +1697,18 @@ fn main() -> anyhow::Result<()> {
         let s = shared.clone();
         tokio::spawn(async move { monitor_loop(s).await });
     });
-    // GUI blockiert den Main-Thread; Tokio laeuft auf Worker-Threads weiter.
+    // The GUI blocks the main thread; Tokio keeps running on its worker threads.
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 760.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 720.0]),
         ..Default::default()
     };
     let shared2 = shared.clone();
     let _ = eframe::run_native(
-        "JTorProxy v3 – Rust/arti",
+        "jtorproxy - JDownloader over Tor",
         options,
         Box::new(move |_cc| Ok(Box::new(GuiApp::new(shared2)) as Box<dyn eframe::App>)),
     );
-    // Falls GUI geschlossen/nicht verfuegbar: als Daemon weiterlaufen.
+    // If the GUI is closed or unavailable, keep running as a daemon.
     rt.block_on(async {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -1699,7 +1724,7 @@ mod tests {
 
     #[test]
     fn java_hash_matches_jdk() {
-        // Gegen Java String.hashCode geprueft (Python-Referenz, UTF-16).
+        // Checked against Java's String.hashCode (UTF-16).
         assert_eq!(java_hash("ddownload.com"), 1832401279);
         assert_eq!(java_hash("update.jdownloader.org"), 1307192432);
         assert_eq!(java_hash("api.ipify.org"), 1580134167);
@@ -1709,31 +1734,34 @@ mod tests {
     fn first_link_url_prefers_fields_then_raw() {
         let e = r#"{"name":"x","containerUrl":"https://c.example/f","url":"CRYPTED:AAA"}"#;
         assert_eq!(first_link_url(e).as_deref(), Some("CRYPTED:AAA"));
-        let e2 = r#"{"name":"y","host":"h","properties":"nichts"}"#;
+        let e2 = r#"{"name":"y","host":"h","properties":"nothing"}"#;
         assert_eq!(first_link_url(e2), None);
-        let e3 = r#"{"name":"z","note":"siehe https://plain.example/dl?id=1, danke"}"#;
+        let e3 = r#"{"name":"z","note":"see https://plain.example/dl?id=1, thanks"}"#;
         assert_eq!(first_link_url(e3).as_deref(), Some("https://plain.example/dl?id=1"));
     }
 
     #[test]
-    fn export_reads_real_cfg() {
-        let out = std::env::temp_dir().join("jtorproxy-rust-test-links.md");
+    fn ipv6_destination_is_formatted_correctly() {
+        let b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(std::net::Ipv6Addr::from(b).to_string(), "2001:db8::1");
+    }
+
+    #[test]
+    fn export_reads_real_cfg_if_present() {
+        let has_list = std::fs::read_dir(cfg_dir())
+            .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("downloadList")))
+            .unwrap_or(false);
+        if !has_list {
+            return; // no JDownloader data on this machine: nothing to test
+        }
+        let out = std::env::temp_dir().join("jtorproxy-test-links.md");
         let (total, with_addr, crypted) = export_links_markdown(&cfg_dir(), &out)
-            .expect("Export gegen echte cfg muss laufen");
-        assert!(total > 100, "erwartet hunderte Links, got {total}");
-        assert_eq!(total, with_addr + crypted + count_without(&out));
+            .expect("export against the real cfg must work");
+        let without = std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .matches("no address\n")
+            .count();
+        assert_eq!(total, with_addr + crypted + without);
         let _ = std::fs::remove_file(&out);
     }
-
-    fn count_without(out: &Path) -> usize {
-        std::fs::read_to_string(out)
-            .unwrap_or_default()
-            .matches("ohne Adresse\n")
-            .count()
-    }
 }
-
-
-
-
-
