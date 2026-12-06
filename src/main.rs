@@ -64,6 +64,24 @@ fn desired_relay_count(s: &Settings) -> usize {
 }
 const RELAY_MAX_FAILS: u64 = 5;
 const RELAY_BAN_MS: u64 = 5 * 60 * 1000;
+// Minute probe: every PROBE_INTERVAL_MS one random usable relay gets fresh
+// circuits. Good ones simply stay; bad ones are caught by the normal health
+// path (connect failures -> quarantine). Never a full rotation.
+const PROBE_INTERVAL_MS: i64 = 60_000;
+
+/// Picks a pseudo-random index below `usable_len` (xorshift64*, no extra
+/// dependency for a single index) and advances the state.
+fn probe_pick(state: &mut u64, usable_len: usize) -> usize {
+    let mut x = state.wrapping_add(0x9E3779B97F4A7C15);
+    if x == 0 {
+        x = 0x2545F4914F6CDD1D;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    (x >> 11) as usize % usable_len.max(1)
+}
 // Per-connection keepalive: grace period with no kicks, idle read timeout
 // (stale streams), and minimum average throughput afterwards (slow streams).
 const STREAM_GRACE_SECS: f64 = 60.0;
@@ -370,6 +388,8 @@ struct Shared {
     reconnect_window_start_ms: AtomicI64,
     stall_ticks: Mutex<u64>,
     speed_low_since_ms: AtomicI64,
+    last_probe_ms: AtomicI64,
+    probe_seed: AtomicU64,
     speed_watch_info: Mutex<String>,
     bootstrap_info: Mutex<String>,
     jd_status: Mutex<String>,
@@ -409,6 +429,8 @@ impl Shared {
             reconnect_window_start_ms: AtomicI64::new(now_ms()),
             stall_ticks: Mutex::new(0),
             speed_low_since_ms: AtomicI64::new(0),
+            last_probe_ms: AtomicI64::new(0),
+            probe_seed: AtomicU64::new(now_ms() as u64 ^ (std::process::id() as u64)),
             speed_watch_info: Mutex::new("OK".to_string()),
             bootstrap_info: Mutex::new("Bootstrap: starting...".to_string()),
             jd_status: Mutex::new("starting...".to_string()),
@@ -1500,6 +1522,34 @@ async fn monitor_loop(shared: Arc<Shared>) {
                 }
             }
         }
+        // Minute probe: swap one random usable relay for fresh circuits, globally.
+        // A good relay simply stays (no failures, no ban); a bad one is caught by
+        // the normal connect-failure path. In-flight streams keep their old
+        // circuits untouched; only new streams use the fresh identity.
+        {
+            let now = now_ms();
+            if now - shared.last_probe_ms.load(Ordering::SeqCst) >= PROBE_INTERVAL_MS {
+                shared.last_probe_ms.store(now, Ordering::SeqCst);
+                let usable: Vec<usize> = {
+                    let n = shared.identities.lock().unwrap().len();
+                    (0..n).filter(|&i| relay_usable(&shared, i)).collect()
+                };
+                if !usable.is_empty() {
+                    let mut seed = shared.probe_seed.load(Ordering::SeqCst);
+                    let idx = usable[probe_pick(&mut seed, usable.len())];
+                    shared.probe_seed.store(seed, Ordering::SeqCst);
+                    if let Some(handle) = shared.tor.lock().unwrap().clone() {
+                        // Bounds-checked: a rotation may have shrunk the pool since.
+                        let mut ids = shared.identities.lock().unwrap();
+                        if idx < ids.len() {
+                            ids[idx] = Some(handle.isolated_client());
+                            shared.health[idx].fails.store(0, Ordering::SeqCst);
+                            shared.log(format!("Minute probe: relay #{idx} refreshed with fresh circuits."));
+                        }
+                    }
+                }
+            }
+        }
         // Stall: only rotate on absolutely zero progress for 60 s. Trickling traffic
         // (below a threshold but above 0) means working circuits; rotating would
         // destroy them and start over (rotation spiral).
@@ -2248,6 +2298,22 @@ mod tests {
         // Unparseable values stay unmanaged instead of guessing.
         assert_eq!(parse_settings("jdMaxDownloads=lots\n").jd_max_downloads, 0);
         assert_eq!(parse_settings("jdMaxChunks=\n").jd_max_chunks, 0);
+    }
+
+    #[test]
+    fn probe_pick_stays_in_range_and_advances() {
+        let mut seed = 12345u64;
+        for _ in 0..1000 {
+            assert!(probe_pick(&mut seed, 20) < 20);
+        }
+        // Deterministic for the same seed, state advances.
+        let mut a = 99u64;
+        let mut b = 99u64;
+        assert_eq!(probe_pick(&mut a, 7), probe_pick(&mut b, 7));
+        probe_pick(&mut a, 7);
+        assert_ne!(a, 99u64);
+        // Degenerate pool size never panics.
+        assert_eq!(probe_pick(&mut a, 0), 0);
     }
 
     #[test]

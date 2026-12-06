@@ -15,7 +15,9 @@ it works much better.
   per-connection mode the relay pool grows gradually toward at least
   `jdMaxDownloads` x `jdMaxChunks` identities (one new identity per monitor tick
   while demand exceeds the pool, never in a jump). A per-stream keepalive closes
-  stale or persistently slow connections
+  stale or persistently slow connections. A minute probe refreshes one random
+  usable relay with fresh circuits; good relays simply stay, bad ones are
+  caught by the normal connect-failure quarantine
 - Reconnect endpoint `http://127.0.0.1:9998/reconnect` for JDownloader (LiveHeader): every call
   builds fresh circuits
 - Writes the JDownloader proxy and reconnect configuration, and starts JDownloader if needed
